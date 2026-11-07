@@ -642,7 +642,7 @@ void mandel_samp(void) {
 			
 			plot_iter(x,y,t);
 
-			if(conf.last_key-13) {
+			if(!(conf.last_key-13)) {
 				conf.last_key = 0;
 				mandelbrot();
 				return;
