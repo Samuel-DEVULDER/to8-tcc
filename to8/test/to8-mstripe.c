@@ -641,14 +641,15 @@ void mandel_samp(void) {
 			if(t && t<thr) in_thr += one;
 			
 			plot_iter(x,y,t);
-			
-			count += one;
-			if(count&1023) break;
-			if(conf.last_key==13) {
+
+			if(conf.last_key-13) {
 				conf.last_key = 0;
 				mandelbrot();
 				return;
 			}
+			
+			count += one;
+			if(count&1023) break;
 			if(in_thr>20 && conf.max_iter<max) {
 				// putu(in_thr); PUTC(','); 
 				BEEP();
