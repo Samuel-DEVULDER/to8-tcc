@@ -306,7 +306,7 @@ asm(
 #else
 f8p24 fmul(f8p24 a, f8p24 b) {
         unsigned long long m1 = (unsigned)a, m2 = (unsigned)b, m3 = m1*m2;
-        f8p24 s3 = m3>>24;
+        f8p24 s3 = m3>>FIX_FRAC;
         if (a < 0) s3 -= b<<8;
         if (b < 0) s3 -= a<<8;
         return s3;
@@ -314,7 +314,7 @@ f8p24 fmul(f8p24 a, f8p24 b) {
 
 f8p24 fsqr(f8p24 a) {
         unsigned long long m1 = (unsigned)a, m3 = m1*m1;
-        f8p24 s3 = m3>>24;
+        f8p24 s3 = m3>>FIX_FRAC;
         if (a < 0) s3 -= a<<9;
         return s3;
 }
@@ -390,7 +390,8 @@ struct config {
         unsigned char col[1024];
         
         short n_iter;
-	unsigned char running;
+	unsigned char last_key, running;
+	unsigned time_ms;
 } conf;
 
 #define INIT(max_iter, cr, ci, h) \
@@ -400,7 +401,7 @@ void init_conf(struct config *conf, iter_t max_iter,
         f8p24 cr, f8p24 ci, f8p24 height) {
         const int one = 1, 
                   max = sizeof(conf->col)/sizeof(conf->col[0]);
-        unsigned char * const col = conf->col;
+        unsigned char *col = conf->col;
         
         const f8p24 width = fmul(height,F2FIX(1.6));
         
@@ -408,7 +409,7 @@ void init_conf(struct config *conf, iter_t max_iter,
         // access in plot_iter stays in bounds (fixes the latent col[1024]
         // overread of the full view - the pixels that escaped on the first
         // check now fall on the outermost band instead of reading garbage).
-        if(max_iter >= max) max_iter = max - 1;
+        if(max_iter >= max) max_iter = max - one;
         
         conf->n_iter   = 0;
         conf->max_iter = max_iter + one;
@@ -427,11 +428,15 @@ void init_conf(struct config *conf, iter_t max_iter,
         // colors x (solid + 50/50 checkerboard toward the NEXT color), the
         // 31 -> 1 wrap being graded by the same checkerboard. Stored
         // pre-shifted by +1 so that plot_iter only does (p + ((x+y)&1))>>1.
-        for(int c = one, i = max; i -= one;) {
-                i[col] = c + 1;
-                if(i<=max_iter && (c+=one)==32) c = one;
+        *col = 0;
+        for(int z = 31, c = z, i = max; i -= one;) {
+		col += one; *col = c;
+                if(!((c -= one) - one)) c = z;
         }
-        0[col] = 0;
+}
+
+void home(void)  {
+	INIT(88, -0.74f ,0.00f, 2.20f);
 }
 
 // Plot a pixel from its iteration count. conf.col[] maps the iteration to
@@ -440,9 +445,9 @@ void init_conf(struct config *conf, iter_t max_iter,
 // hardware colors p..p+1, and 16 folds back to 1 (the red <-> purple wrap).
 // col[0] = 0 still gives the black interior with no extra test.
 void plot_iter(int x, int y, int iter) {
-	int p = conf.col[iter];
+	int p = iter[conf.col];
 	if(p) p = (p+((x+y)&1))>>1;
-	fast_plot(x, y, p==16?1:p);
+	fast_plot(x, y, p-16?p:1);
 }
 
 int iterate(f8p24 cr, f8p24 ci) {
@@ -453,7 +458,11 @@ int iterate(f8p24 cr, f8p24 ci) {
     f8p24 m, zr2, zi2, w2;
 
     if(!conf.running) return 0;
-    else if(KTST()) conf.running = GETC()-3;
+    else if(KTST()) {
+	    int k = GETC();
+	    if(k) conf.last_key = k;
+	    conf.running = k - 3;
+    }
 
     conf.n_iter = one + conf.n_iter;   /* global load on the right: LD2m + ADD direct, no spill */
 
@@ -561,6 +570,17 @@ void stripe(int bx, int bw, f8p24 cr, f8p24 ci) {
         }
 }
 
+void start_run(void) {
+	conf.n_iter = 0;
+	conf.running = 1;
+	conf.time_ms = readMillis();
+}
+
+void stop_run(void) {
+	conf.time_ms = readMillis()-conf.time_ms;
+	conf.running = 0;
+}
+
 void mandelbrot(void) {
         const int one = 1;
         const f8p24 cr_base = conf.cr_min + conf.cr_rng, 
@@ -572,9 +592,8 @@ void mandelbrot(void) {
         f8p24 ci,cr;
         
         // TODO: calibrate colors
+	start_run();
 	
-	conf.running = 1;
-
         // init right[] with the off-screen column x = WIDTH (just right of the
         // screen): computed, never plotted. ci runs bottom -> top.
         cr = cr_base + conf.cr_dlt; ci = ci_base /*- step_y*/;
@@ -594,8 +613,56 @@ void mandelbrot(void) {
 			plot_iter(0, y -= one, iterate(cr, ci += step_y));
 		}
         }
-	
-	conf.running = 0;
+	stop_run();
+}
+
+void mandel_samp(void) {
+        const f8p24 cr_base = conf.cr_min,
+                    ci_base = conf.ci_min + conf.ci_rng,
+		    cr_rng  = conf.cr_rng,
+		    ci_rng  = conf.ci_rng;
+		    
+	const int max = sizeof(conf.col)/sizeof(conf.col[0]);
+
+	int in_thr = 0, thr = (conf.max_iter*6554)>>16, count =  0;
+	int one = 1, rng = one, x, y, t;
+
+	start_run();
+	do {
+		if(rng<128000) for(;;) {
+			x = (y = rng>>2)/200;
+			y -= x*200;
+			
+			f8p24 cr = cr_base + fmul(cr_rng,x*F2FIX(1/160.0)),
+			      ci = ci_base - fmul(ci_rng,y*F2FIX(1/200.0));
+		
+			t = iterate(cr,  ci);
+
+			if(t && t<thr) in_thr += one;
+			
+			plot_iter(x,y,t);
+			
+			count += one;
+			if(count&1023) break;
+			if(conf.last_key==13) {
+				conf.last_key = 0;
+				mandelbrot();
+				return;
+			}
+			if(in_thr>20 && conf.max_iter<max) {
+				// putu(in_thr); PUTC(','); 
+				BEEP();
+				conf.max_iter = (conf.max_iter*(65536+16384))>>16;
+				if(conf.max_iter>max) conf.max_iter = max;
+				thr = (conf.max_iter*6554)>>16;
+				rng = one; count = in_thr = 0;
+			}
+		}
+		t = rng+rng;
+		rng = 0x1FFFF & (rng+(t+t));	
+	}  while(conf.running && rng-1);
+
+	stop_run();
 }
 
 /* ── Interactive zoom selector ───────────────────────────────────────── */
@@ -666,7 +733,7 @@ static void xor_box(int x, int y, int w, int  h)  {
 
 void zoom_box(int x, int y, int h) {
 	int w = (h*52429)>>16, one = 1;
-	xor_box(x - w, y -  h, w+(w-one), h+(h-one));
+	xor_box(x - w, y -  h + one, w+w, h+h);
 }
 
 /* One function, all state local: rubber-band rectangle over the rendered
@@ -695,7 +762,7 @@ void zoom_box(int x, int y, int h) {
  */
 int zoom(struct  config *conf) {
         f8p24 xr = conf->cr, xi = conf->ci;
-	f8p24 dr = conf->cr_dlt, di = conf->ci_dlt;
+	f8p24 dr = conf->cr_dlt, di = conf->ci_dlt<<1;
 	
         int x = WIDTH/2, y = HEIGHT/2, one = 1;     /* rect center, pixels */
         int h = HEIGHT*0.35;         /* rect size, pixels */
@@ -706,8 +773,16 @@ int zoom(struct  config *conf) {
 		// putu(c);
 		zoom_box(x,y,h);
 		switch(c)  {
+		case 30: // HOME
+			x = WIDTH/2;
+			y = HEIGHT/2;
+			h = HEIGHT*0.35;
+			break;
+		case 12: // RAZ
+			home();
+			return 1;
 		case 13: // enter
-			init_conf(conf,256,xr,xi,fmul(conf->ch, (h<<24)/100));
+			init_conf(conf,conf->max_iter,xr,xi,fmul(conf->ch, (h<<24)/100));
 			return 1;
 		case 2: // STOP
 			return  0;
@@ -724,11 +799,13 @@ int zoom(struct  config *conf) {
 			x += one; xr += dr;
 			break;
 		case 10: // down
-			y += one; xi -= di;
+			y += one+one; xi -= di;
 			break;
 		case 11: // up
-			y -= one; xi += di;
+			y -= one+one; xi += di;
 			break;
+		// default:
+			// putu(c);
 		}
 		zoom_box(x,y,h);
         }
@@ -772,17 +849,16 @@ static const unsigned short pal[16] = {  /* Turbo sampled t=i/14 */
 
 void init_gfx(void) {
 	CURSOR(0);
+	INK(0);
 	BORDER(0);
 	GFX(GFX_MODE_BM16);
         SETP(0xFF, (int)pal, 0);
 }
 
 void main(int ac,  char **av) {
-        unsigned t;
+	init_gfx();	
+        home();
 
-	init_gfx();
-	
-        INIT(33, -0.74f ,0.00f, 2.20f);
         /* ── The classics ───────────────────────────────────────────── */
         // INIT(32,  -0.740000, 0.000000, 2.2000);  /* full view (yours)          */
         // INIT(1024,  -0.744300, 0.131800, 0.0050); /* Seahorse Valley     */
@@ -801,9 +877,8 @@ void main(int ac,  char **av) {
         // INIT(96,  -0.152800, 1.039700, 0.0300);  /* 2nd Feigenbaum point (p3 bulb) */
 
 	do  {
-		t = readMillis();
-		mandelbrot();
-		t = readMillis() - t;
+		// mandelbrot();
+		mandel_samp();
 		BEEP();
 	} while(zoom(&conf));
 
@@ -812,11 +887,12 @@ void main(int ac,  char **av) {
         puts("Mandelbrot stripes ");
         putu(BLK_W);
         puts("px in ");
-        put_time(t);
+        put_time(conf.time_ms);
         puts("\r\n");
-        puts("calc: ");
+	puts("iter: "); putu(conf.max_iter);
+        puts("\r\ncalc: ");
         putu(conf.n_iter);
-        puts("  fill: ");
+        puts("\r\nfill: ");
         puti((WIDTH+1)*HEIGHT - conf.n_iter);
         puts("\r\n");
 }
