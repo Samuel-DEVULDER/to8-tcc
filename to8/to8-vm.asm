@@ -332,11 +332,11 @@ opLD2   pulu    b,y
         ldx     b,s
 opLD2a  ldd     ,x
         std     <R0lo
-        bpl     opEXTu2
+        bpl     opLDu2b
         bra     opLD2c
 opEXT2  pulu    y
         ldb     <R0lo
-        bpl     opEXTu2        
+        bpl     opLDu2b        
 opLD2c  ldd     #-1
         std     <R0hi
         jmp     ,y
@@ -351,9 +351,13 @@ opLDu2  pulu    b,y
         ldx     b,s
 opLDu2a ldd     ,x      ; TODO banking
         std     <R0lo
-opEXTu2 ldd     #0
+opLDu2b ldd     #0
         std     <R0hi
         jmp     ,y
+
+opEXTu2 ldd     #0
+        std     <R0hi
+        PULU    PC
 
 opLD4m  pulu    x,y
         bra     opLD4a
