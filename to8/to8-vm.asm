@@ -517,10 +517,15 @@ opADDa  ldd     <R0lo
         addd    2,y
         std     <R0lo
         ldd     ,y
+        bcc     opADDd
         adcb    <R0hi+1
         adca    <R0hi
         std     <R0hi
 opADDc  jmp     ,x
+opADDd  beq     opADDc
+        addd    <R0hi
+        std     <R0hi
+        jmp     ,x      
 
 opADD2  pulu    d
         leax    a,s
