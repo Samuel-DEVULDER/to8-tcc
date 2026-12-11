@@ -188,22 +188,22 @@ opCMP2  pulu    d
         ldd     ,x
         subd    ,y
         bgt     opCMP_1
-        blt     opCMP_m1
+        blt     opCMP_m1+2
         ldd     2,x
 opUCMPc subd    2,y
         bcs     opCMP_m1
         bhi     opCMP_1
         bra     opLD_LH
 
-opCMPi  leay    ,u
-        leau    4,u
-        bra     opCMPa
 opCMP   pulu    b
         leay    b,s
+        bra     opCMPa
+opCMPi  leay    ,u
+        leau    4,u
 opCMPa  ldd     <R0hi
         subd    ,y
         bgt     opCMP_1
-        blt     opCMP_m1
+        blt     opCMP_m1+2
         ldd     <R0lo
         bra     opUCMPc
 
@@ -305,23 +305,23 @@ opLD1b  sex
         jmp     ,y
 
 opLDu1m pulu    x,y
-        bra     opLDu1a
-opLDu1r pulu    y
-        ldx     <R0lo
-        bra     opLDu1a
-opLDu1  pulu    b,y
-        addb    #2
-        ldx     b,s
-opLDu1a ldb     ,x   ; TODO banking
+        ldb     ,x   ; TODO banking
         bra     opLDu1b
-opEXTu1 pulu    y
-        ldb     <R0lo+1
+opLDu1r pulu    y
+        ldb     [R0lo]
+        bra     opLDu1b
+opLDu1  pulu    b,y
+*        addb    #2
+        ldb     [b,s]
 opLDu1b clra
         std     <R0lo
         clrb
         std     <R0hi
         jmp     ,y
-
+opEXTu1 pulu    y
+        ldb     <R0lo+1
+        bra     opLDu1b
+        
 opLD2m  pulu    x,y
         bra     opLD2a
 opLD2r  pulu    y
@@ -359,14 +359,14 @@ opEXTu2 ldd     #0
         std     <R0hi
         PULU    PC
 
-opLD4m  pulu    x,y
-        bra     opLD4a
 opLD4r  pulu    y
         ldx     <R0lo   ; TODO banking
         bra     opLD4a
 opLD4   pulu    b,y
         addb    #2
         ldx     b,s
+        bra     opLD4a
+opLD4m  pulu    x,y
 opLD4a  ldd     ,x
         ldx     2,x
         std     <R0hi
@@ -374,11 +374,11 @@ opLD4a  ldd     ,x
         jmp     ,y
 
 * store
-opST1m  pulu    x,y
-        bra     opST1a
 opST1   pulu    b,y
-        addb    #2
+*        addb    #2
         ldx     b,s
+        bra     opST1a
+opST1m  pulu    x,y
 opST1a  lda     <R0lo+1
         sta     ,x     ; TODO banking
         jmp     ,y
@@ -1688,7 +1688,7 @@ LD4m    macro
 
 LDu1    macro
         fdb     opLDu1
-        fcb     \0
+        fcb     \0+2
         endm
 LDu2    macro
         fdb     opLDu2
@@ -1714,7 +1714,7 @@ ST      macro
         endm
 ST1     macro
         fdb     opST1
-        fcb     \0
+        fcb     \0+2
         endm
 ST2     macro
         fdb     opST2
