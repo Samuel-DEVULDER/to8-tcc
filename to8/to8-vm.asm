@@ -374,11 +374,11 @@ opLD4a  ldd     ,x
         jmp     ,y
 
 * store
+opST1m  pulu    x,y
+        bra     opST1a
 opST1   pulu    b,y
 *        addb    #2
         ldx     b,s
-        bra     opST1a
-opST1m  pulu    x,y
 opST1a  lda     <R0lo+1
         sta     ,x     ; TODO banking
         jmp     ,y
