@@ -286,23 +286,22 @@ opMOV   pulu    d,y
         stx     a,s
         jmp     ,y
 
-opLD1m  pulu    x,y
-        bra     opLD1a
-opLD1r  pulu    y
-        ldx     <R0lo
-        bra     opLD1a
-opLD1   pulu    b,y
-        addb    #2
-        ldx     b,s
-opLD1a  ldb     ,x   ; TODO banking
+opLD1m pulu    x,y
+        ldb     ,x   ; TODO banking
         bra     opLD1b
-opEXT1  pulu    y
-        ldb     <R0lo+1
+opLD1r pulu    y
+        ldb     [R0lo]
+        bra     opLD1b
+opLD1   pulu    b,y
+        ldb     [b,s]
 opLD1b  sex
         std     <R0lo
         sta     <R0hi+1
         sta     <R0hi
         jmp     ,y
+opEXT1  pulu    y
+        ldb     <R0lo+1
+        bra     opLD1b
 
 opLDu1m pulu    x,y
         ldb     ,x   ; TODO banking
@@ -1662,7 +1661,7 @@ LD      macro
         endm
 LD1     macro
         fdb     opLD1
-        fcb     \0
+        fcb     \0+2
         endm
 LD2     macro
         fdb     opLD2
