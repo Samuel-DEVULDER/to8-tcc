@@ -550,13 +550,13 @@ opSUB2  pulu    d
         std     <R0hi
         pulu    pc
 
-opSUBi  leay    ,u
-        leau    6,u
-        ldx     -2,u
-        bra     opSUBa
 
 opSUB   pulu    b,x
         leay    b,s
+        bra     opSUBa
+opSUBi  leay    ,u
+        leau    6,u
+        ldx     -2,u
 opSUBa  ldd     <R0lo
         subd    2,y
         std     <R0lo
