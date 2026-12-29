@@ -485,6 +485,11 @@ int iterate(f8p24 cr, f8p24 ci) {
 
     conf.stats[conf.mode].n_iter++;
 
+    if(KTST()) {
+        int k = GETC();
+        if(k) conf.last_key = k;
+    }
+
     do {
         zi2 = fsqr(zi);
         zr2 = fsqr(zr);
@@ -511,34 +516,39 @@ static void start_timing(void) {
         struct run_stats *st = &conf.stats[conf.mode];
         if(!st->timing) { st->start_ms = readMillis(); st->timing = 1; }
 }
-static int poll_key(void) {
-        if(KTST()) { int k = GETC(); if(k) conf.last_key = k; return k; }
-        return 0;
-}
 static void clear_screen(void) {
         int x, y;
         for(y=0; y<HEIGHT; y++) for(x=0; x<WIDTH; x++) fast_plot(x,y,0);
 }
 static void reset_sample(void) { sm.started = 1; sm.done = 0; sm.rng = 1; }
-static void sample_step(void) {
+static int mandel_sample(void) {
         const f8p24 cr_base = conf.cr_min,
                     ci_base = conf.ci_min + conf.ci_rng,
                     cr_rng  = conf.cr_rng,
                     ci_rng  = conf.ci_rng;
-        int x, y, t;
+        const int one = 1;
+        int x, y, t, k = 0;
+        unsigned rng;
         f8p24 cr, ci;
-        if(sm.done) return;
-        while(sm.rng>=128000) {
-                sm.rng = (sm.rng*5) & 0x1FFFF;
-                if(sm.rng==1) { sm.done = 1; return; }
+        if(sm.done) return 0;
+        rng = sm.rng;
+        for(;;) {
+                if(rng < 128000) {
+                        y = rng>>2; x = y/200; y -= x*200;
+                        cr = cr_base + fmul(cr_rng, x*F2FIX(1/160.0));
+                        ci = ci_base - fmul(ci_rng, y*F2FIX(1/200.0));
+                        t = iterate(cr, ci);
+                        plot_iter(x, y, t);
+                }
+                t = rng+rng;
+                rng = 0x1FFFF & (rng+(t+t));
+                if(!(rng - one)) { sm.started = sm.done = sm.rng = one; return 0; }
+                if(conf.auto_trigger) { k = -1; break; }
+                k = conf.last_key;
+                if(k) { conf.last_key = 0; break; }
         }
-        y = sm.rng>>2; x = y/200; y -= x*200;
-        cr = cr_base + fmul(cr_rng, x*F2FIX(1/160.0));
-        ci = ci_base - fmul(ci_rng, y*F2FIX(1/200.0));
-        t = iterate(cr, ci);
-        plot_iter(x, y, t);
-        sm.rng = (sm.rng*5) & 0x1FFFF;
-        if(sm.rng==1) sm.done = 1;
+        sm.started = one; sm.done = 0; sm.rng = rng;
+        return k;
 }
 
 // Compute and plot one line of the stripe, pixel by pixel, right to left.
@@ -575,70 +585,90 @@ static void reset_stripe(void) {
         ss.bx = WIDTH; ss.bw = 0; ss.y = HEIGHT; ss.prev_idx = HEIGHT;
         ss.phase = PH_SCAN; ss.col = -1; ss.check_v = -1; ss.v = -1;
 }
-static void stripe_next(void) {
-        int right_edge;
-        if(ss.next_x<=0) { ss.done = 1; return; }
-        right_edge = ss.next_x;
-        ss.next_x -= BLK_W;
-        if(ss.next_x>0) { ss.bx = ss.next_x; ss.bw = BLK_W; }
-        else { ss.bx = 0; ss.bw = right_edge; }
-        ss.cr = ss.cr_base + (ss.bx+ss.bw-WIDTH)*conf.cr_dlt;
-        ss.ci = ss.ci_base; ss.y = HEIGHT; ss.prev_idx = HEIGHT;
-        if(ss.bw==1) ss.phase = PH_LAST1; else ss.phase = PH_SCAN;
-}
-static void stripe_resume_scan(void) {
-        if(ss.yf<=0) { stripe_next(); return; }   /* bas atteint : rien a rescanner sous y=0 (right[-k] sinon) */
-        ss.y = ss.yf; ss.ci = ss.ciF; ss.phase = PH_SCAN;
-}
-static void stripe_step(void) {
+/* cr_base/ci_base/ciF stay in ss (touched once per stripe, not per line);
+   ss.v and ss.check_v are write-only (never read back): not saved. */
+#define STRIPE_NEXT \
+        do { if(next_x<=0) { done = 1; } else { \
+                next_x -= BLK_W; \
+                if(next_x>0) { bx = next_x; bw = BLK_W; } \
+                else { bx = 0; bw = next_x + BLK_W; } \
+                cr = ss.cr_base + (bx+bw-WIDTH)*step_x; \
+                ci = ss.ci_base; y = HEIGHT; prev_idx = HEIGHT; \
+                if(bw==1) phase = PH_LAST1; else phase = PH_SCAN; \
+        } } while(0)
+
+#define STRIPE_RESUME \
+        do { if(yf<=0) { STRIPE_NEXT; } \
+             else { y = yf; ci = ss.ciF; phase = PH_SCAN; } } while(0)
+
+/* Long-running stripe renderer: ss is copied into local slots on entry,
+   the loop runs until a key is pressed / auto_trigger / rendering done,
+   then the state is stored back into ss. Returns 0=done, -1=auto, >0=key. */
+static int mandel_stripe(void) {
         const f8p24 step_y = conf.ci_dlt, step_x = conf.cr_dlt;
-        int v, old;
-        if(ss.done) return;
-        if(ss.init_idx>0) {
-                int y = --ss.init_idx;
-                right[y] = iterate(ss.cr_base + conf.cr_dlt,
-                                   ss.ci_base + (HEIGHT-y)*step_y);
-                if(!ss.init_idx) stripe_next();
-                return;
-        }
-        switch(ss.phase) {
-        case PH_LAST1:
-                ss.ci += step_y; ss.y--;
-                v = iterate(ss.cr, ss.ci);
-                plot_iter(ss.bx, ss.y, v);
-                if(!ss.y) stripe_next();
-                break;
-        case PH_SCAN:
-                ss.ci += step_y; ss.y--; ss.prev_idx--;
-                ss.col = line_uniform(ss.cr, ss.ci, ss.bx, ss.bw, ss.y, &right[ss.prev_idx]);
-                if(ss.col>=0 && ss.y) { ss.yu = ss.y; ss.phase = PH_SIDE; }
-                else if(!ss.y) stripe_next();
-                break;
-        case PH_SIDE: {
-                f8p24 crL = ss.cr + (1-ss.bw)*step_x;
-                ss.y--; ss.ci += step_y;
-                v = iterate(crL, ss.ci);
-                plot_iter(ss.bx, ss.y, v);
-                old = right[--ss.prev_idx]; right[ss.prev_idx] = v; ss.v = v;
-                if((v-ss.col) || (v-old)) {
-                        ss.yf = ss.y; ss.ciF = ss.ci; ss.phase = PH_CHECK;
-                } else if(!ss.y) {
-                        ss.yf = 0; ss.ciF = ss.ci; ss.phase = PH_CHECK;
+        int init_idx = ss.init_idx, next_x = ss.next_x;
+        int bx = ss.bx, bw = ss.bw, y = ss.y, prev_idx = ss.prev_idx;
+        int phase = ss.phase;
+        int col = ss.col, yu = ss.yu, yf = ss.yf;
+        int fill_y = ss.fill_y;
+        int done = ss.done, k = 0, v, old;
+        f8p24 cr = ss.cr, ci = ss.ci;
+        if(done) return 0;
+        for(;;) {
+                if(init_idx>0) {
+                        old = --init_idx;
+                        right[old] = iterate(ss.cr_base + step_x, ss.ci_base + (HEIGHT-old)*step_y);
+                        if(!init_idx) STRIPE_NEXT;
+                } else switch(phase) {
+                case PH_LAST1:
+                        ci += step_y; y--;
+                        v = iterate(cr, ci);
+                        plot_iter(bx, y, v);
+                        if(!y) STRIPE_NEXT;
+                        break;
+                case PH_SCAN:
+                        ci += step_y; y--; prev_idx--;
+                        col = line_uniform(cr, ci, bx, bw, y, &right[prev_idx]);
+                        if(col>=0 && y) { yu = y; phase = PH_SIDE; }
+                        else if(!y) STRIPE_NEXT;
+                        break;
+                case PH_SIDE: {
+                        y--; ci += step_y;
+                        v = iterate(cr + (1-bw)*step_x, ci);
+                        plot_iter(bx, y, v);
+                        old = right[--prev_idx]; right[prev_idx] = v;
+                        if((v-col) || (v-old)) {
+                                yf = y; ss.ciF = ci; phase = PH_CHECK;
+                        } else if(!y) {
+                                yf = 0; ss.ciF = ci; phase = PH_CHECK;
+                        }
+                        break; }
+                case PH_CHECK:
+                        v = line_uniform(cr, ci, bx+1, bw-1, y, NULL);
+                        if(v==col) { fill_y = y; phase = PH_FILL; }
+                        else { y++; ci -= step_y; if(y>=yu) STRIPE_RESUME; }
+                        break;
+                case PH_FILL:
+                        if(fill_y>=yu) { STRIPE_RESUME; break; }
+                        for(old=bw-1; old>=1; old--) plot_iter(bx+old, fill_y, col);
+                        if(++fill_y>=yu) STRIPE_RESUME;
+                        break;
                 }
-                break; }
-        case PH_CHECK:
-                ss.check_v = line_uniform(ss.cr, ss.ci, ss.bx+1, ss.bw-1, ss.y, NULL);
-                if(ss.check_v==ss.col) { ss.fill_y = ss.y; ss.phase = PH_FILL; }
-                else { ss.y++; ss.ci -= step_y; if(ss.y>=ss.yu) stripe_resume_scan(); }
-                break;
-        case PH_FILL: {
-                int x;
-                if(ss.fill_y>=ss.yu) { stripe_resume_scan(); break; }
-                for(x=ss.bw-1; x>=1; x--) plot_iter(ss.bx+x, ss.fill_y, ss.col);
-                if(++ss.fill_y>=ss.yu) stripe_resume_scan();
-                break; }
+                if(conf.auto_trigger) { k = -1; break; }
+                if(done) break;
+                k = conf.last_key;
+                if(k) { conf.last_key = 0; break; }
         }
+        ss.started = 1; ss.done = done; ss.init_idx = init_idx; ss.next_x = next_x;
+        ss.bx = bx; ss.bw = bw; ss.y = y; ss.prev_idx = prev_idx; ss.phase = phase;
+        ss.col = col; ss.yu = yu; ss.yf = yf;
+        ss.fill_y = fill_y;
+        ss.cr = cr; ss.ci = ci;
+        return k;
 }
+#undef STRIPE_RESUME
+#undef STRIPE_NEXT
+
 static void reset_renderers(void) {
         reset_stripe(); reset_sample();
         conf.near_count = 0; conf.auto_trigger = 0;
@@ -875,17 +905,18 @@ void main(int ac,  char **av) {
         conf.stats[1].start_ms = 0; conf.stats[1].timing = 0;
         home(); clear_screen(); reset_renderers(); start_timing();
         for(;;) {
-                if(conf.mode==MODE_STRIPE ? ss.done : sm.done) {
+                int k;
+                if(conf.mode==MODE_STRIPE) k = mandel_stripe();
+                else k = mandel_sample();
+                if(k==0) {
                         int act; pause_timing(); BEEP();
                         act = zoom(); if(!handle_zoom(act)) break; continue;
                 }
-                if(conf.mode==MODE_STRIPE) stripe_step(); else sample_step();
-                if(conf.auto_trigger) { auto_bump(); continue; }
-                k = poll_key(); if(!k) continue;
+                if(k<0) { auto_bump(); continue; }
                 if(k==13) {
                         /* bascule de mode : l'etat de chaque rendu reste dans
                            sa struct (ss/sm), aucune reinitialisation :
-                           a la re-entree, stripe_step()/sample_step()
+                           a la re-entree, mandel_stripe()/mandel_sample()
                            reprennent exactement depuis la struct. */
                         pause_timing();
                         if(conf.mode==MODE_STRIPE) conf.mode = MODE_SAMPLE;
