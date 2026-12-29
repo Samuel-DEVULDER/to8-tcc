@@ -428,6 +428,9 @@ void init_conf(struct config *conf, iter_t max_iter,
                   max = sizeof(conf->col)/sizeof(conf->col[0]);
         unsigned char *col = conf->col;
         
+        // belt-and-braces: keep width=height*1.6 far from the f8p24 limit
+        // (128) whatever the caller (zoom saturates earlier, with a BEEP).
+        if(height > F2FIX(32)) height = F2FIX(32);
         const f8p24 width = fmul(height,F2FIX(1.6));
         
         // iterate() returns up to max_iter: keep it <= 1023 so the col[]
@@ -762,19 +765,27 @@ int zoom(void) {
                 case 30: // HOME
                 case 12: // RAZ
                         return ZA_HOME;
-                case 13: // ENTER
-                        init_conf(&conf,conf.max_iter-1,xr,xi,fmul(conf.ch, (h<<24)/100));
+                case 13: { // ENTER
+                        // ((h<<16)/100)<<8 == (h<<24)/100 in f8p24, but safe
+                        // for h up to 400 (h<<24 overflowed int32 at h>=128).
+                        f8p24 nh = fmul(conf.ch, ((h<<16)/100)<<8);
+                        if(nh > F2FIX(32)) { nh = F2FIX(32); BEEP(); }
+                        init_conf(&conf,conf.max_iter-1,xr,xi,nh);
                         return ZA_APPLY;
+                }
                 case 3:  // CTRL-C
                         return ZA_QUIT;
                 case 2:  // STOP
                 case 27: // ESC
                         return ZA_RESUME;
-                case '+': case 29: // DEL
+                case '+': case 29: // DEL (zoom out, x1.05/press, cap 400)
+                        if(h >= 400) { BEEP(); break; }
                         h = 1+((h*68813)>>16);
+                        if(h > 400) h = 400;
                         break;
-                case '-': case 28: // INS
-                        if(h>4) h = (h*62415)>>16;
+                case '-': case 28: // INS (zoom in, x0.952/press)
+                        if(h > 4) h = (h*62415)>>16;
+                        else BEEP();
                         break;
                 case 8: //  left
                         x -= one; xr -= dr;
