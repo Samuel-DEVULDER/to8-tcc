@@ -115,6 +115,20 @@ void put_time(unsigned t) {
         }
 }
 
+void putu32(unsigned long t) {
+        unsigned long r = t/10;
+        if(r) putu32(r);
+        r *= 10;
+        PUTC(t - r + '0');
+}
+void put_time32(unsigned long t) {
+        char *sep="", *bl=" ";
+        if(t>3600000UL) { puts(sep); sep=bl; putu32(t/3600000UL); t%=3600000UL; puts("h"); }
+        if(t>60000UL)   { puts(sep); sep=bl; putu32(t/60000UL);   t%=60000UL;   puts("m"); }
+        if(t>1000UL)    { puts(sep); sep=bl; putu32(t/1000UL);    t%=1000UL;    puts("s"); }
+        if(t>0 || !*sep) { puts(sep); putu32(t); puts("ms"); }
+}
+
 // ==================== CONFIG ====================
 #define FIX_FRAC 24
 
@@ -380,19 +394,30 @@ typedef unsigned short iter_t;
 
 // Number of iterate() calls = number of individually computed pixels.
 // Filled (non-computed) pixels = WIDTH*HEIGHT - n_iter, displayed at exit.
+enum run_mode { MODE_STRIPE = 0, MODE_SAMPLE = 1 };
+enum zoom_action { ZA_RESUME = 0, ZA_APPLY = 1, ZA_HOME = 2, ZA_QUIT = 3 };
+struct run_stats { unsigned long time_ms; unsigned long n_iter; unsigned long start_ms; unsigned char timing; };
 struct config {
         iter_t max_iter;
         f8p24 cr, ci, ch;
-        
         f8p24 cr_min, ci_min;
-        f8p24 cr_rng, ci_rng; 
+        f8p24 cr_rng, ci_rng;
         f8p24 cr_dlt, ci_dlt;
         unsigned char col[1024];
-        
-        short n_iter;
-	unsigned char last_key, running;
-	unsigned time_ms;
+        unsigned char last_key;
+        int mode, auto_iter;
+        unsigned near_count;
+        int auto_trigger;
+        struct run_stats stats[2];
 } conf;
+static iter_t right[HEIGHT];
+enum stripe_phase { PH_SCAN = 0, PH_SIDE = 1, PH_CHECK = 2, PH_FILL = 3, PH_LAST1 = 4 };
+struct stripe_state {
+        int started, done, init_idx, next_x, bx, bw, y, prev_idx, phase;
+        int col, yu, yf, v, check_v, fill_y;
+        f8p24 cr, ci, ciF, cr_base, ci_base;
+} ss;
+struct sample_state { int started, done; unsigned rng; } sm;
 
 #define INIT(max_iter, cr, ci, h) \
         init_conf(&conf, max_iter, F2FIX(cr), F2FIX(ci), F2FIX(h))
@@ -409,9 +434,8 @@ void init_conf(struct config *conf, iter_t max_iter,
         // access in plot_iter stays in bounds (fixes the latent col[1024]
         // overread of the full view - the pixels that escaped on the first
         // check now fall on the outermost band instead of reading garbage).
-        if(max_iter >= max) max_iter = max - one;
+        if(max_iter >= 1023) max_iter = 1022;
         
-        conf->n_iter   = 0;
         conf->max_iter = max_iter + one;
         
         conf->cr = cr;
@@ -451,40 +475,68 @@ void plot_iter(int x, int y, int iter) {
 }
 
 int iterate(f8p24 cr, f8p24 ci) {
-    const int one = 1; 
+    const int one = 1;
     f8p24 zr = cr, zi = ci;
     int iter = conf.max_iter;
-    
     f8p24 m, zr2, zi2, w2;
 
-    if(!conf.running) return 0;
-    else if(KTST()) {
-	    int k = GETC();
-	    if(k) conf.last_key = k;
-	    conf.running = k - 3;
-    }
-
-    conf.n_iter = one + conf.n_iter;   /* global load on the right: LD2m + ADD direct, no spill */
+    conf.stats[conf.mode].n_iter++;
 
     do {
         zi2 = fsqr(zi);
         zr2 = fsqr(zr);
         m   = zr2 + zi2;
-        
+
         w2  = fsqr(zr + zi);
-        zi = ci + (w2 - m);       
+        zi = ci + (w2 - m);
         zr = cr + (zr2 - zi2);
 
         iter -= one;
     } while (iter && m < FIX_FOUR+1);
 
+    if(conf.auto_iter && (iter==1 || iter==2) && ++conf.near_count>20)
+        conf.auto_trigger = 1;
+
     return iter;
 }
 
-// Iteration of the pixel (bx+bw, y): the column just right of the stripe
-// being processed. Filled by the init with the off-screen column x=WIDTH,
-// then rewritten column-by-column by each stripe for ALL 200 lines.
-static iter_t right[HEIGHT];
+static void pause_timing(void) {
+        struct run_stats *st = &conf.stats[conf.mode];
+        if(st->timing) { st->time_ms += (unsigned long)(readMillis() - st->start_ms); st->timing = 0; }
+}
+static void start_timing(void) {
+        struct run_stats *st = &conf.stats[conf.mode];
+        if(!st->timing) { st->start_ms = readMillis(); st->timing = 1; }
+}
+static int poll_key(void) {
+        if(KTST()) { int k = GETC(); if(k) conf.last_key = k; return k; }
+        return 0;
+}
+static void clear_screen(void) {
+        int x, y;
+        for(y=0; y<HEIGHT; y++) for(x=0; x<WIDTH; x++) fast_plot(x,y,0);
+}
+static void reset_sample(void) { sm.started = 1; sm.done = 0; sm.rng = 1; }
+static void sample_step(void) {
+        const f8p24 cr_base = conf.cr_min,
+                    ci_base = conf.ci_min + conf.ci_rng,
+                    cr_rng  = conf.cr_rng,
+                    ci_rng  = conf.ci_rng;
+        int x, y, t;
+        f8p24 cr, ci;
+        if(sm.done) return;
+        while(sm.rng>=128000) {
+                sm.rng = (sm.rng*5) & 0x1FFFF;
+                if(sm.rng==1) { sm.done = 1; return; }
+        }
+        y = sm.rng>>2; x = y/200; y -= x*200;
+        cr = cr_base + fmul(cr_rng, x*F2FIX(1/160.0));
+        ci = ci_base - fmul(ci_rng, y*F2FIX(1/200.0));
+        t = iterate(cr, ci);
+        plot_iter(x, y, t);
+        sm.rng = (sm.rng*5) & 0x1FFFF;
+        if(sm.rng==1) sm.done = 1;
+}
 
 // Compute and plot one line of the stripe, pixel by pixel, right to left.
 // cr = cr of the stripe's RIGHT pixel (x = bx+bw-1), ci = the line's ci,
@@ -514,157 +566,92 @@ int line_uniform(f8p24 cr, f8p24 ci, int bx, int bw, int y, iter_t *right) {
         return col;
 }
 
-// Process one vertical stripe [bx..bx+bw-1], bottom-up.
-// cr = cr of the stripe's RIGHT pixel (x = bx+bw-1) - constant for the
-// whole stripe. ci = ci of the bottom line (y = HEIGHT-1).
-void stripe(int bx, int bw, f8p24 cr, f8p24 ci) {
+static void reset_stripe(void) {
+        ss.started = 1; ss.done = 0; ss.init_idx = HEIGHT; ss.next_x = WIDTH;
+        ss.cr_base = conf.cr_min + conf.cr_rng; ss.ci_base = conf.ci_min;
+        ss.bx = WIDTH; ss.bw = 0; ss.y = HEIGHT; ss.prev_idx = HEIGHT;
+        ss.phase = PH_SCAN; ss.col = -1; ss.check_v = -1; ss.v = -1;
+}
+static void stripe_next(void) {
+        int right_edge;
+        if(ss.next_x<=0) { ss.done = 1; return; }
+        right_edge = ss.next_x;
+        ss.next_x -= BLK_W;
+        if(ss.next_x>0) { ss.bx = ss.next_x; ss.bw = BLK_W; }
+        else { ss.bx = 0; ss.bw = right_edge; }
+        ss.cr = ss.cr_base + (ss.bx+ss.bw-WIDTH)*conf.cr_dlt;
+        ss.ci = ss.ci_base; ss.y = HEIGHT; ss.prev_idx = HEIGHT;
+        if(ss.bw==1) ss.phase = PH_LAST1; else ss.phase = PH_SCAN;
+}
+static void stripe_resume_scan(void) {
+        if(ss.yf<=0) { stripe_next(); return; }   /* bas atteint : rien a rescanner sous y=0 (right[-k] sinon) */
+        ss.y = ss.yf; ss.ci = ss.ciF; ss.phase = PH_SCAN;
+}
+static void stripe_step(void) {
         const f8p24 step_y = conf.ci_dlt, step_x = conf.cr_dlt;
-        const int one = 1;
-        
-        // cr of the stripe's LEFT column x = bx (cr decreases leftwards)
-        const f8p24 crL = cr + (one-bw)*step_x;
-        
-        iter_t *prev = &right[HEIGHT];
-        int old, col, v, y;
-        
-        for (/*ci -= step_y,*/ y = HEIGHT; y && conf.running;) {
-                // --- phase 1: plain line scan until a uniform line (or y < 0) ---
-                do {
-                        ci += step_y; y -= one;
-                        col = line_uniform(cr, ci, bx, bw, y, --prev);
-                } while (col<0 && y);
-                if (!y) break;              // stripe finished without rectangle
-                int yu = y;
-
-                // --- phase 2: sides only, one iterate() per line, walking up ---
-                do {
-                        y -= one; 
-                        v = iterate(crL, ci += step_y);  // left pixel (x = bx), plotted
-                        plot_iter(bx, y, v);
-                        old = *--prev;              // column x = bx+bw, already known
-                        *prev = v;
-                } while(!(v-col) && !(v-old) && y);
-                int yf = y; f8p24 ciF = ci;   // ci(yf), to resume the scan (phase 4)
-
-                // --- phase 3: interior, checked from its bottom line upward ---
-                bw -= one; bx += one;
-                for(v=-1; y<yu && (v-col); ci -=step_y, y += one) {
-                        v = line_uniform(cr, ci, bx, bw, y, NULL);
+        int v, old;
+        if(ss.done) return;
+        if(ss.init_idx>0) {
+                int y = --ss.init_idx;
+                right[y] = iterate(ss.cr_base + conf.cr_dlt,
+                                   ss.ci_base + (HEIGHT-y)*step_y);
+                if(!ss.init_idx) stripe_next();
+                return;
+        }
+        switch(ss.phase) {
+        case PH_LAST1:
+                ss.ci += step_y; ss.y--;
+                v = iterate(ss.cr, ss.ci);
+                plot_iter(ss.bx, ss.y, v);
+                if(!ss.y) stripe_next();
+                break;
+        case PH_SCAN:
+                ss.ci += step_y; ss.y--; ss.prev_idx--;
+                ss.col = line_uniform(ss.cr, ss.ci, ss.bx, ss.bw, ss.y, &right[ss.prev_idx]);
+                if(ss.col>=0 && ss.y) { ss.yu = ss.y; ss.phase = PH_SIDE; }
+                else if(!ss.y) stripe_next();
+                break;
+        case PH_SIDE: {
+                f8p24 crL = ss.cr + (1-ss.bw)*step_x;
+                ss.y--; ss.ci += step_y;
+                v = iterate(crL, ss.ci);
+                plot_iter(ss.bx, ss.y, v);
+                old = right[--ss.prev_idx]; right[ss.prev_idx] = v; ss.v = v;
+                if((v-ss.col) || (v-old)) {
+                        ss.yf = ss.y; ss.ciF = ss.ci; ss.phase = PH_CHECK;
+                } else if(!ss.y) {
+                        ss.yf = 0; ss.ciF = ss.ci; ss.phase = PH_CHECK;
                 }
-                // rectangle [y-1..yu] confirmed: fill the lines above yc with no
-                // iterate() at all - left edge already plotted in phase 2,
-                // interior + right edge get the rectangle value
-                for(; y < yu; y += one) {
-                        for(int x = bw; (x -= one)>=0;) {
-                                plot_iter(x + bx, y, col);
-                        }
-                }
-                bw += one; bx -= one;
-
-                // --- phase 4: resume the plain scan at yf (its interior has not
-                //     been computed yet; the scan recomputes the whole line) ---
-                ci = ciF; y = yf;
-        
-                // debug
-                // plot(bx, y, 15);
+                break; }
+        case PH_CHECK:
+                ss.check_v = line_uniform(ss.cr, ss.ci, ss.bx+1, ss.bw-1, ss.y, NULL);
+                if(ss.check_v==ss.col) { ss.fill_y = ss.y; ss.phase = PH_FILL; }
+                else { ss.y++; ss.ci -= step_y; if(ss.y>=ss.yu) stripe_resume_scan(); }
+                break;
+        case PH_FILL: {
+                int x;
+                if(ss.fill_y>=ss.yu) { stripe_resume_scan(); break; }
+                for(x=ss.bw-1; x>=1; x--) plot_iter(ss.bx+x, ss.fill_y, ss.col);
+                if(++ss.fill_y>=ss.yu) stripe_resume_scan();
+                break; }
         }
 }
-
-void start_run(void) {
-	conf.n_iter = 0;
-	conf.running = 1;
-	conf.time_ms = readMillis();
+static void reset_renderers(void) {
+        reset_stripe(); reset_sample();
+        conf.near_count = 0; conf.auto_trigger = 0;
+}
+static void auto_bump(void) {
+        iter_t nm;
+        conf.auto_trigger = 0; conf.near_count = 0;
+        if(conf.max_iter>=1023) return;
+        pause_timing(); BEEP();
+        nm = conf.max_iter + conf.max_iter/10;
+        if(nm<=conf.max_iter) nm = conf.max_iter + 1;
+        if(nm>1023) nm = 1023;
+        conf.max_iter = nm;
+        reset_renderers(); clear_screen(); start_timing();
 }
 
-void stop_run(void) {
-	conf.time_ms = readMillis()-conf.time_ms;
-	conf.running = 0;
-}
-
-void mandelbrot(void) {
-        const int one = 1;
-        const f8p24 cr_base = conf.cr_min + conf.cr_rng, 
-                    ci_base = conf.ci_min,
-                    step_x  = conf.cr_dlt*BLK_W,
-                    step_y  = conf.ci_dlt;
-        
-        int x, y;
-        f8p24 ci,cr;
-        
-        // TODO: calibrate colors
-	start_run();
-	
-        // init right[] with the off-screen column x = WIDTH (just right of the
-        // screen): computed, never plotted. ci runs bottom -> top.
-        cr = cr_base + conf.cr_dlt; ci = ci_base /*- step_y*/;
-        for(y = HEIGHT; y;) {
-                right[y -= one] = iterate(cr, ci += step_y);
-        }
-
-        // stripes right to left. cr = cr of the stripe's RIGHT pixel; ci of the
-        // bottom line is CI_BASE for every stripe (each stripe sweeps the full
-        // height). The first stripe's right pixel is x = WIDTH-1.
-        for(cr = cr_base + step_x, x = WIDTH; (x-=BLK_W)>0;) {
-                stripe(x, BLK_W, cr -= step_x, ci_base);
-        }
-        if((x += BLK_W)>=2) stripe(0, x, cr - step_x, ci_base);
-        else if(x) {
-		for(ci = ci_base - step_y, cr -= step_x, y = HEIGHT; y;) {
-			plot_iter(0, y -= one, iterate(cr, ci += step_y));
-		}
-        }
-	stop_run();
-}
-
-void mandel_samp(void) {
-        const f8p24 cr_base = conf.cr_min,
-                    ci_base = conf.ci_min + conf.ci_rng,
-		    cr_rng  = conf.cr_rng,
-		    ci_rng  = conf.ci_rng;
-		    
-	const int max = sizeof(conf.col)/sizeof(conf.col[0]);
-
-	int in_thr = 0, thr = (conf.max_iter*6554)>>16, count =  0;
-	int one = 1, rng = one, x, y, t;
-
-	start_run();
-	do {
-		if(rng<128000) for(;;) {
-			x = (y = rng>>2)/200;
-			y -= x*200;
-			
-			f8p24 cr = cr_base + fmul(cr_rng,x*F2FIX(1/160.0)),
-			      ci = ci_base - fmul(ci_rng,y*F2FIX(1/200.0));
-		
-			t = iterate(cr,  ci);
-
-			if(t && t<thr) in_thr += one;
-			
-			plot_iter(x,y,t);
-
-			if(!(conf.last_key-13)) {
-				conf.last_key = 0;
-				mandelbrot();
-				return;
-			}
-			
-			count += one;
-			if(count&1023) break;
-			if(in_thr>20 && conf.max_iter<max) {
-				// putu(in_thr); PUTC(','); 
-				BEEP();
-				conf.max_iter = (conf.max_iter*(65536+16384))>>16;
-				if(conf.max_iter>max) conf.max_iter = max;
-				thr = (conf.max_iter*6554)>>16;
-				rng = one; count = in_thr = 0;
-			}
-		}
-		t = rng+rng;
-		rng = 0x1FFFF & (rng+(t+t));	
-	}  while(conf.running && rng-1);
-
-	stop_run();
-}
 
 /* ── Interactive zoom selector ───────────────────────────────────────── */
 
@@ -761,54 +748,48 @@ void zoom_box(int x, int y, int h) {
  * pressed without the dcmoto ASCII normalization). GETC polls 0 when
  * idle: spin until non-zero.
  */
-int zoom(struct  config *conf) {
-        f8p24 xr = conf->cr, xi = conf->ci;
-	f8p24 dr = conf->cr_dlt, di = conf->ci_dlt<<1;
-	
-        int x = WIDTH/2, y = HEIGHT/2, one = 1;     /* rect center, pixels */
-        int h = HEIGHT*0.35;         /* rect size, pixels */
+int zoom(void) {
+        f8p24 xr = conf.cr, xi = conf.ci;
+        f8p24 dr = conf.cr_dlt, di = conf.ci_dlt<<1;
+        int x = WIDTH/2, y = HEIGHT/2, one = 1;
+        int h = HEIGHT*0.35;
 
         zoom_box(x,y,h);
-	for(;;) {
-		int c; while(!(c = GETC()));
-		// putu(c);
-		zoom_box(x,y,h);
-		switch(c)  {
-		case 30: // HOME
-			x = WIDTH/2;
-			y = HEIGHT/2;
-			h = HEIGHT*0.35;
-			break;
-		case 12: // RAZ
-			home();
-			return 1;
-		case 13: // enter
-			init_conf(conf,conf->max_iter,xr,xi,fmul(conf->ch, (h<<24)/100));
-			return 1;
-		case 2: // STOP
-			return  0;
-		case '+': case 29: // DEL
-			h = 1+((h*68813)>>16); // +5%
-			break;
-		case '-': case 28: // INS
-			if(h>4) h = (h*62415)>>16; // -5%
-			break;
-		case 8: //  left
-			x -= one; xr -= dr;
-			break;
-		case 9: // right
-			x += one; xr += dr;
-			break;
-		case 10: // down
-			y += one+one; xi -= di;
-			break;
-		case 11: // up
-			y -= one+one; xi += di;
-			break;
-		// default:
-			// putu(c);
-		}
-		zoom_box(x,y,h);
+        for(;;) {
+                int c; while(!(c = GETC()));
+                zoom_box(x,y,h);
+                switch(c)  {
+                case 30: // HOME
+                case 12: // RAZ
+                        return ZA_HOME;
+                case 13: // ENTER
+                        init_conf(&conf,conf.max_iter-1,xr,xi,fmul(conf.ch, (h<<24)/100));
+                        return ZA_APPLY;
+                case 3:  // CTRL-C
+                        return ZA_QUIT;
+                case 2:  // STOP
+                case 27: // ESC
+                        return ZA_RESUME;
+                case '+': case 29: // DEL
+                        h = 1+((h*68813)>>16);
+                        break;
+                case '-': case 28: // INS
+                        if(h>4) h = (h*62415)>>16;
+                        break;
+                case 8: //  left
+                        x -= one; xr -= dr;
+                        break;
+                case 9: // right
+                        x += one; xr += dr;
+                        break;
+                case 10: // down
+                        y += one+one; xi -= di;
+                        break;
+                case 11: // up
+                        y -= one+one; xi += di;
+                        break;
+                }
+                zoom_box(x,y,h);
         }
 }
 
@@ -856,44 +837,57 @@ void init_gfx(void) {
         SETP(0xFF, (int)pal, 0);
 }
 
-void main(int ac,  char **av) {
-	init_gfx();	
-        home();
-
-        /* ── The classics ───────────────────────────────────────────── */
-        // INIT(32,  -0.740000, 0.000000, 2.2000);  /* full view (yours)          */
-        // INIT(1024,  -0.744300, 0.131800, 0.0050); /* Seahorse Valley     */
-        // INIT(1024, -0.7436439, 0.1318259, 0.0025);  /* Misiurewicz point, centered */
-        // INIT(1024, -0.7268953, 0.1888871, 0.0025);  /* Triple Spiral / Julia Island */
-        // INIT(256, -1.764878, 0.000000, 0.0600);
-        // INIT(96,   0.277000, 0.004000, 0.0040);  /* Elephant Valley (trunks)         */
-        // INIT(128, -0.726900, 0.188900, 0.0040);  /* Triple Spiral / "Julia Island"    */
-        // INIT(96,  -0.745300, 0.112700, 0.0080);  /* double spiral ("Sandstorm")      */
-        // INIT(96,  -0.101100, 0.956300, 0.0050);  /* Scepter Valley (M3,1)             */
-        
-        /* ── Self-similar structures on the real axis ────────────────── */
-        // INIT(128, -1.401155, 0.000000, 0.0200);  /* Feigenbaum point (cascade)     */
-        // INIT(96,  -1.754878, 0.000000, 0.0150);  /* perfect mini-Mandelbrot (period 3) */
-        // INIT(160, -1.940800, 0.000000, 0.0030);  /* period-4 mini-Mandel (deeper) */
-        // INIT(96,  -0.152800, 1.039700, 0.0300);  /* 2nd Feigenbaum point (p3 bulb) */
-
-	do  {
-		// mandelbrot();
-		mandel_samp();
-		BEEP();
-	} while(zoom(&conf));
-
+static int handle_zoom(int act) {
+        if(act==ZA_QUIT) return 0;
+        if(act==ZA_HOME) { home(); reset_renderers(); clear_screen(); }
+        else if(act==ZA_APPLY) { reset_renderers(); clear_screen(); }
+        else if(conf.mode==MODE_STRIPE ? ss.done : sm.done) return 0;
+        start_timing();
+        return 1;
+}
+static void print_stats(void) {
         GFX(GFX_MODE_40); PAPER(0); INK(8); CLS();
-
-        puts("Mandelbrot stripes ");
-        putu(BLK_W);
-        puts("px in ");
-        put_time(conf.time_ms);
-        puts("\r\n");
-	puts("iter: "); putu(conf.max_iter);
-        puts("\r\ncalc: ");
-        putu(conf.n_iter);
-        puts("\r\nfill: ");
-        puti((WIDTH+1)*HEIGHT - conf.n_iter);
-        puts("\r\n");
+        puts("STRIPE "); put_time32(conf.stats[MODE_STRIPE].time_ms);
+        puts(" calc: "); putu32(conf.stats[MODE_STRIPE].n_iter); puts("\r\n");
+        puts("SAMPLE "); put_time32(conf.stats[MODE_SAMPLE].time_ms);
+        puts(" calc: "); putu32(conf.stats[MODE_SAMPLE].n_iter); puts("\r\n");
+        puts("iter: "); putu32(conf.max_iter); puts("\r\n");
+}
+void main(int ac,  char **av) {
+        int k;
+        init_gfx();
+        conf.mode = MODE_STRIPE; conf.auto_iter = 0;
+        conf.near_count = 0; conf.auto_trigger = 0; conf.last_key = 0;
+        conf.stats[0].time_ms = 0; conf.stats[0].n_iter = 0;
+        conf.stats[0].start_ms = 0; conf.stats[0].timing = 0;
+        conf.stats[1].time_ms = 0; conf.stats[1].n_iter = 0;
+        conf.stats[1].start_ms = 0; conf.stats[1].timing = 0;
+        home(); clear_screen(); reset_renderers(); start_timing();
+        for(;;) {
+                if(conf.mode==MODE_STRIPE ? ss.done : sm.done) {
+                        int act; pause_timing(); BEEP();
+                        act = zoom(); if(!handle_zoom(act)) break; continue;
+                }
+                if(conf.mode==MODE_STRIPE) stripe_step(); else sample_step();
+                if(conf.auto_trigger) { auto_bump(); continue; }
+                k = poll_key(); if(!k) continue;
+                if(k==13) {
+                        /* bascule de mode : l'etat de chaque rendu reste dans
+                           sa struct (ss/sm), aucune reinitialisation :
+                           a la re-entree, stripe_step()/sample_step()
+                           reprennent exactement depuis la struct. */
+                        pause_timing();
+                        if(conf.mode==MODE_STRIPE) conf.mode = MODE_SAMPLE;
+                        else conf.mode = MODE_STRIPE;
+                        conf.near_count = 0; start_timing();
+                } else if(k==2) {
+                        int act; pause_timing();
+                        act = zoom(); if(!handle_zoom(act)) break;
+                } else if(k==30 || k==12) {
+                        pause_timing(); home(); reset_renderers(); clear_screen(); start_timing();
+                } else if(k==65 || k==97) {
+                        conf.auto_iter = !conf.auto_iter; conf.near_count = 0;
+                }
+        }
+        print_stats();
 }
