@@ -31,10 +31,11 @@
  *   and store(); the *m opcodes stay for the VT_CONST/VT_SYM absolute
  *   case (e_op_addr renders "0,_sym"). Peephole groups updated
  *   (writes-R0 whitelist, dead-R0 scan skip list, g_counterpart,
- *   stops_fmov_scan, useless_ldf). Reproduced and isolated with
- *   to8/test/to8-fprobe.c: gc.cr/ci/ch/d1/d2 were ALL ZERO with
- *   STF4m 16 (missing operand) in init_like; take_c/take_v/take_i
- *   (constant/variable params, ARG_SYM global stores) were correct.
+ *   stops_fmov_scan, useless_ldf). Reproduced and isolated with a
+ *   throwaway probe (to8-fprobe.c, since deleted): gc.cr/ci/ch/d1/d2
+ *   were ALL ZERO with STF4m 16 (missing operand) in init_like;
+ *   take_c/take_v/take_i (constant/variable params, ARG_SYM global
+ *   stores) were correct.
  * - v8.35.7 CORRECTNESS FIX (D2-A, supersedes D1 v8.35.6 below):
  *   int->float conversion is now LAZY, as the header design always
  *   stated. gen_cvt_itof() emits nothing; a promoted operand stays
