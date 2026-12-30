@@ -275,8 +275,13 @@ void init_conf(struct config *conf, iter_t max_iter,
         conf->ci = ci;
 	conf->ch = height;
         
-        conf->cr_dlt = ((conf->cr_rng = width )+WIDTH/2)/WIDTH;
-        conf->ci_dlt = ((conf->ci_rng = height)+HEIGHT/2)/HEIGHT;
+        // plain /WIDTH: to8-mstripe.c adds +WIDTH/2 (+80) as a fixed-point
+        // rounding nudge - 80 units against width = 3.52<<24, i.e. nothing.
+        // In float that same +80 dominates: (3.52+80)/160 = 0.5225 per
+        // pixel, a 24x too wide window (and 0.511 per line, 46x too
+        // tall), with the whole Mandelbrot shrunk to a central sliver.
+        conf->cr_dlt = (conf->cr_rng = width)/WIDTH;
+        conf->ci_dlt = (conf->ci_rng = height)/HEIGHT;
         
         conf->cr_min = cr - conf->cr_dlt*(WIDTH/2);
         conf->ci_min = ci - conf->ci_dlt*(HEIGHT/2);
@@ -328,7 +333,9 @@ int iterate(f8p24 cr, f8p24 ci) {
         zr = cr + (zr2 - zi2);
 
         iter -= one;
-    } while (iter && m < FIX_FOUR+1);
+    // mstripe's +1 was ONE f8p24 LSB (escape at m >= 4.0000001); in
+    // float FIX_FOUR+1 would be a real 5.0f escape radius.
+    } while (iter && m < FIX_FOUR);
 
     if(conf.auto_iter && !(iter-one)) {
         conf.near_count += one;
