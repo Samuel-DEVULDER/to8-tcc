@@ -1293,6 +1293,45 @@ opSTF8g lsra
         std     1,y
         pulu    pc
 
+* slot-indirect float loads/stores (v8.35.8): the pointer lives in a
+* stack slot, at slot+2 (the R0lo half of a spilled R0 - same "addb #2
+* / ldx b,s" convention as opLD2/opST2). The handler pulls b = slot
+* offset and y = next handler (3 bytes, like the int family), then
+* pshu y re-arms the stream so the shared tails' "pulu pc" resumes. The pshu y must come BEFORE "ldy b,s" clobbers y with the
+ * pointer: the tails' pulu pc resumes from the pushed word, so
+ * pushing after would resume at the pointer itself (executing the
+ * store target as code - found via TOJE trace on fprobe).
+opLDF4i pulu    b,y
+        pshu    y
+        addb    #2
+        ldy     b,s
+        jmp     >opLDFa
+opLDG4i pulu    b,y
+        pshu    y
+        addb    #2
+        ldy     b,s
+        jmp     >opLDGa
+opSTF4i pulu    b,y
+        pshu    y
+        addb    #2
+        ldy     b,s
+        jmp     >opSTF4a
+opLDF8i pulu    b,y
+        pshu    y
+        addb    #2
+        ldy     b,s
+        jmp     >opLDF8b
+opLDG8i pulu    b,y
+        pshu    y
+        addb    #2
+        ldy     b,s
+        jmp     >opLDG8a
+opSTF8i pulu    b,y
+        pshu    y
+        addb    #2
+        ldy     b,s
+        jmp     >opSTF8e
+
 * FPU arithmetic. EXTRAMON routines, called through EXTRA ($EC0C).
 * Conventions CONFIRMED against BASIC 512 ROM + EXTRAMON manual:
 *   - ZERO  = FACEXP==0. The ROM SGN routine ($12A1) does
@@ -1499,6 +1538,57 @@ opITOFm lda     <R0hi           ; FACHO..+2 = top 24 bits
         sta     FACHO+1
         lda     <R0lo
         sta     FACHO+2
+        pulu    pc
+
+* ITOG: G0 = (float)R0 (signed int32 -> ARG), round to nearest.
+* Same conversion as ITOF, result in ARG instead of FAC.
+opITOG  lda     <R0hi
+        bpl     opITOGp
+        anda    #$80            ; sign byte: $80 (opLDFb convention), not $FF
+        sta     ARGSGN
+        jsr     <NEG_           ; R0 = |R0|
+        bra     opITOGn
+opITOGp clra
+        sta     ARGSGN
+opITOGn ldd     <R0hi
+        bne     opITOGs
+        ldd     <R0lo
+        bne     opITOGs
+        clra                    ; R0==0 -> G0 = 0 (ARGEXP=0 ROM marker)
+        sta     ARGEXP
+        sta     ARGHO
+        pulu    pc
+opITOGs clrb                    ; shift count
+opITOGz lda     <R0hi
+        bmi     opITOGe         ; bit31 set: normalized
+        asl     <R0lo+1
+        rol     <R0lo
+        rol     <R0hi+1
+        rol     <R0hi
+        incb
+        bra     opITOGz
+opITOGe pshs    b               ; c6809 lacks SBA: A = 160 - B via stack
+        lda     #160
+        suba    ,s+
+        sta     ARGEXP
+        lda     <R0lo+1         ; dropped byte -> round to nearest
+        anda    #$80
+        beq     opITOGm
+        inc     <R0lo           ; +1 on the 24-bit mantissa
+        bne     opITOGm
+        inc     <R0hi+1
+        bne     opITOGm
+        inc     <R0hi
+        bne     opITOGm
+        ldd     #$8000          ; mantissa hit $1000000: renormalize
+        std     <R0hi
+        inc     ARGEXP
+opITOGm lda     <R0hi           ; ARGHO..+2 = top 24 bits
+        sta     ARGHO
+        lda     <R0hi+1
+        sta     ARGHO+1
+        lda     <R0lo
+        sta     ARGHO+2
         pulu    pc
 
 * operand-less zero loads: F = 0.0 / G = 0.0. FACEXP=0 is the marker;
@@ -2014,7 +2104,7 @@ EXTu2   macro
 * floating point - ops per the to8-gen.c float ISA (v8.0.0+):
 * FMOV, LDFi_0/LDGi_0, LDFi/LDGi, LDF4/LDG4/LDF4m/LDG4m, LDF8/LDG8/
 * LDF8m/LDG8m, STF4/STF8/STF4m/STF8m, FADD/FSUB/FMUL/FDIV (F = G op F),
-* FSCALEi, FCMP (R0 = sign(G-F), F and G survive), FTOI, ITOF.
+* FSCALEi, FCMP (R0 = sign(G-F), F and G survive), FTOI, ITOF, ITOG.
 * No FSEQ/FSNE/... family: the compiler emits FCMP then the INTEGER
 * SEQ/SNE/SLT/... on R0. No FNEG/FABS/transcendentals: not in the ISA
 * (libm territory).
@@ -2049,6 +2139,9 @@ FTOI    macro
 ITOF    macro
         fdb     opITOF
         endm
+ITOG    macro
+        fdb     opITOG
+        endm
 
 * operand-less zero loads
 LDFi_0  macro
@@ -2056,6 +2149,72 @@ LDFi_0  macro
         endm
 LDGi_0  macro
         fdb     opLDGi_0
+        endm
+
+* 2-word inline immediates - the generator renders these big-endian
+* IEEE (out_float, v8.35.5), matching how opLDFb/opLDGb read them
+LDFi    macro
+        fdb     opLDFi,\0,\1
+        endm
+LDGi    macro
+        fdb     opLDGi,\0,\1
+        endm
+
+* register transfer (0 operand)
+FMOV    macro
+        fdb     opFMOV
+        endm
+
+* own-slot loads/stores: handler pulls a 2-byte operand (pulu d),
+* B = slot offset used by "leay b,s" (signed 8-bit)
+LDF4    macro
+        fdb     opLDF4,\0
+        endm
+LDG4    macro
+        fdb     opLDG,\0
+        endm
+STF4    macro
+        fdb     opSTF4,\0
+        endm
+
+* absolute-address loads/stores: handler pulls Y (pulu y), so the
+* address is the SECOND macro argument (\1) - the generator renders
+* ARG_SYM as "0,_sym" (v8.16.0/v8.35.1), same convention as ST*m/CALLm
+LDF4m   macro
+        fdb     opLDF4m,\1
+        endm
+LDG4m   macro
+        fdb     opLDG4m,\1
+        endm
+STF4m   macro
+        fdb     opSTF4m,\1
+        endm
+
+* slot-indirect loads/stores (v8.35.8): pointer held in a stack slot,
+* single byte operand = slot offset (same convention as ST1/ST2/ST4)
+LDF4i   macro
+        fdb     opLDF4i
+        fcb     \0
+        endm
+LDG4i   macro
+        fdb     opLDG4i
+        fcb     \0
+        endm
+STF4i   macro
+        fdb     opSTF4i
+        fcb     \0
+        endm
+LDF8i   macro
+        fdb     opLDF8i
+        fcb     \0
+        endm
+LDG8i   macro
+        fdb     opLDG8i
+        fcb     \0
+        endm
+STF8i   macro
+        fdb     opSTF8i
+        fcb     \0
         endm
 
         endc

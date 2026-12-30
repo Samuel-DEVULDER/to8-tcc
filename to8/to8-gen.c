@@ -1,8 +1,97 @@
 /* TO8 backend for TCC - single-register pseudo-ASM generator.
  *
- * Version : 8.35.3 (gfunc_call spills register-backed args before pushes)
+ * Version : 8.35.8 (slot-indirect float memory ops LDF/LDG/STF *4i/*8i)
  *
  * Changelog:
+ * - v8.35.8 CORRECTNESS FIX (slot-indirect float memory ops): the
+ *   float ISA had NO slot-indirect variants. Any float load/store
+ *   through a pointer held in a stack slot - p->field inside a
+ *   function (the address is computed into R0 then spilled to a temp
+ *   slot), VT_LLOCAL floats, register-computed lvalues - emitted an
+ *   *m opcode with an ARG_SLOT operand that the LDF4m/LDG4m/STF4m...
+ *   macros silently DROPPED (\1 is the ARG_SYM name only): the
+ *   assembler saw "fdb opSTF4m," with no operand (c6809 "Missing
+ *   Operand" warnings, previously dismissed as benign), and at
+ *   runtime the handler's "pulu y" swallowed the NEXT opcode's
+ *   address as its pointer, storing FAC into the code stream. First
+ *   victim: to8-mflt.c init_conf() - every conf float field stored
+ *   0.0, so every pixel computed the degenerate origin (iter=0
+ *   everywhere, ss.right[] all zero) and the whole Mandelbrot
+ *   rendered black. New OP_LDF4i/OP_LDG4i/OP_LDF8i/OP_LDG8i/
+ *   OP_STF4i/OP_STF8i + VM handlers op*4i/op*8i
+ *   ("pulu b,y / pshu y / addb #2 / ldy b,s / jmp <shared tail>":
+ *   the next handler must be pushed BEFORE "ldy b,s" clobbers y with
+ *   the pointer, else the tails' "pulu pc" resumes AT the pointer and
+ *   executes the store target as code; caught via TOJE trace on
+ *   fprobe) -
+ *   the same slot+2 pointer convention as opLD2/opST2, the 16-bit
+ *   pointer being the R0lo half of a spilled R0 (opST writes R0hi at
+ *   fc and R0lo at fc+2). The generator now emits the i variants for
+ *   VT_LLOCAL and temp-spill (register) addressing in to8_load_fg()
+ *   and store(); the *m opcodes stay for the VT_CONST/VT_SYM absolute
+ *   case (e_op_addr renders "0,_sym"). Peephole groups updated
+ *   (writes-R0 whitelist, dead-R0 scan skip list, g_counterpart,
+ *   stops_fmov_scan, useless_ldf). Reproduced and isolated with
+ *   to8/test/to8-fprobe.c: gc.cr/ci/ch/d1/d2 were ALL ZERO with
+ *   STF4m 16 (missing operand) in init_like; take_c/take_v/take_i
+ *   (constant/variable params, ARG_SYM global stores) were correct.
+ * - v8.35.7 CORRECTNESS FIX (D2-A, supersedes D1 v8.35.6 below):
+ *   int->float conversion is now LAZY, as the header design always
+ *   stated. gen_cvt_itof() emits nothing; a promoted operand stays
+ *   r=TREG_R0 holding the raw int, typed float, and converts at load
+ *   time: to F via OP_ITOF (want_g=0 fallback, unchanged) or to G via
+ *   the new OP_ITOG (want_g=1 non-lvalue case, was an internal error).
+ *   This fixes both shapes: "int <op> float" (slow path loads the
+ *   left operand into G with ITOG after gv() put the right in F) and
+ *   "float <op> int" (the eager conversion used to clobber F - the
+ *   left operand - before gen_opf even ran; now nothing is emitted
+ *   at promotion). D1's relabels in gen_opf are removed: in lazy
+ *   mode a parked operand is NOT in F yet. Companion fix in
+ *   store(): a float-typed value still in R0 (parked int) spilled
+ *   via save_reg_upstack() now converts with OP_ITOF and takes the
+ *   float store path, instead of storing raw int bits that would be
+ *   re-read as a float. Same invariant at promotion: an int lvalue
+ *   is materialized into R0 by gen_cvt_itof() before the lazy
+ *   retag, so load paths never read int storage as float. New
+ *   OP_ITOG handler opITOG in to8-vm.asm
+ *   (mirror of opITOF writing ARG instead of FAC) + ITOG macro;
+ *   peephole groups updated (reads R0, invalidates G, not F).
+ * - v8.35.6 CORRECTNESS FIX in gen_opf (D1): an int->float promotion
+ *   is eager - gen_cvt_itof() emits OP_ITOF immediately and gen_cast()
+ *   (tccgen.c) leaves the SValue in r=TREG_R0, now typed float. The
+ *   converted value IS in F, but left_was_f0 only recognised
+ *   r==TREG_F0, so "int_expr <op> float" took the slow path:
+ *   gv(RC_FLOAT) clobbered F with the right operand, then
+ *   to8_load_fg(want_g=1) hit the parked non-lvalue and raised the
+ *   internal error (to8-mflt.c:453, "(bx+bw-WIDTH)*step_x"). gen_opf
+ *   now relabels a parked left operand r=TREG_F0 before the
+ *   FSCALE/fast/slow paths - the eager ITOF already put it in F, so
+ *   no new instruction and no temp slot. Guard: the right operand
+ *   must not itself be parked (its ITOF would have been emitted
+ *   last, leaving F holding the RIGHT value); that mirror shape
+ *   ("float <op> int") is untouched. The FSCALE swapped-operand
+ *   branch relabels likewise so gv(RC_FLOAT) cannot emit a second,
+ *   corrupting ITOF (opITOF normalises R0 in place).
+ * - v8.35.5 CORRECTNESS FIX (float immediates): two defects in the
+ *   never-before-assembled LDFi/LDGi literal path, first exercised by
+ *   to8-mflt.c (the first .c to fold 32-bit float constants inline;
+ *   c6809 died 211 times with "Expression Error"):
+ *   (a) to8-vm.asm defined the operand-less LDFi_0/LDGi_0 macros but
+ *   never the 2-word LDFi/LDGi forms the generator emits. Both added
+ *   ("fdb opLDFi,\0,\1", same convention as LDi).
+ *   (b) out_float() rendered the host's LITTLE-endian byte pairs (the
+ *   v7.40.0 "byte sequence matches host layout, conversion is punted
+ *   to the VM" idea) - but the VM reads inline operands BIG-endian:
+ *   opLDFb does LDD ,Y on them, exactly like FDB storage and like the
+ *   (symmetric, hence never broken) opSTF4/opLDF4 slot memory. The
+ *   VM converts IEEE->MBF, but it reads the IEEE bytes big-endian;
+ *   LE bytes for 1.0f (00,00,80,3F) load as $0000 = zero, not 1.0f.
+ *   out_float/out_double now emit big-endian words: 1.6f ->
+ *   "$3fcc,$cccd" (FDB stores 3F CC CC CD). Slots were never affected
+ *   (STF4/LDF4 are symmetric) and every folded float constant went
+ *   through the now-fixed inline path, so nothing ever depended on
+ *   the wrong order at runtime. Verified: to8-mflt.sap assembles
+ *   with 000000 errors.
  * - v8.35.3 CORRECTNESS FIX in gfunc_call: arguments evaluated into a
  *   register (e.g. "(conf.max_iter*81920)>>16" left in R0) were pushed
  *   AFTER the next argument's LD4m/LDI had clobbered R0, so the call
@@ -11,7 +100,7 @@
  *   push loop, so the push at each index reads the real value.
  *   to8-mstripe's init_conf(&conf,(max_iter*81920)>>16,...) now passes
  *   the computed max_iter instead of conf.cr, so max_iter grows by
- *   ×1.25 per zoom instead of collapsing toward /4.
+ *   1.25x per zoom instead of collapsing toward /4.
  *
  * - v8.35.2 HARDENING in to8_render_line: the source-line markers
  *   ("* NNN: <text>") copy the C source line VERBATIM - a control byte
@@ -977,18 +1066,18 @@
  *   itself trivially correct and self-documenting (bits & 0xFFFF,
  *   bits >> 16, etc.), regardless of host byte order.
  *
- *   For float/double specifically, the byte SEQUENCE deliberately
- *   matches the host's native layout (see the ARCHITECTURE NOTE above:
- *   float/double constants stay little-endian on this backend, byte-
- *   order conversion is punted to the real 6809 LDF/LDG/STF/STG). The
- *   two/four words are built from consecutive byte PAIRS taken in
- *   host memory order (first pair -> first word, etc.), each pair
- *   read as a big-endian 16-bit value. Since a real 6809 assembler's
- *   FDB directive stores each word big-endian (high byte, then low
- *   byte) at consecutive addresses, printing the words in this order
- *   reproduces the EXACT SAME byte sequence in 6809 memory as in host
- *   memory - verified on 1.0f (0x3F800000): host bytes are
- *   00,00,80,3F; FDB $0000,$803F stores 00,00,80,3F - identical.
+ *   For float/double specifically, v8.35.5 REVERSED the word order
+ *   (this superseded the original v7.40.0 decision to keep the host's
+ *   little-endian byte sequence and "punt" byte-order to the VM: the
+ *   VM's opLDFb/opLDGb do convert IEEE->MBF, but they read the IEEE
+ *   bytes BIG-ENDIAN - LDD ,Y - exactly like FDB storage and the
+ *   symmetric opSTF4/opLDF4 slot memory, so little-endian bytes for
+ *   1.0f (00,00,80,3F) actually loaded as $0000 = zero). The words
+ *   are now built from the REVERSED byte pairs, each pair still read
+ *   as a big-endian 16-bit value: since FDB stores each word
+ *   big-endian at consecutive addresses, 1.6f (LE bytes
+ *   CD,CC,CC,3F) renders as $3fcc,$cccd and FDB stores the
+ *   big-endian IEEE sequence 3F,CC,CC,CD in 6809 memory.
  *
  *   out_int16() picks decimal or $hex per-word, whichever renders
  *   SHORTER (both candidates are formatted and compared by string
@@ -1535,7 +1624,7 @@ ST_FUNC void gen_be32_impl(int v);
 /* v8.34.1: stamped by to8_print_banner into every generated listing -
  * KEEP IN SYNC with the "Version :" line at the top of this file (the
  * v8.32.0..v8.34.0 bumps forgot it; see header changelog). */
-#define TO8_GEN_VERSION "8.35.3"
+#define TO8_GEN_VERSION "8.35.8"
 
 /* must be defined before gfunc_prolog/epilog call them */
 ST_FUNC void gen_bounds_prolog(void) {}
@@ -1701,6 +1790,7 @@ typedef enum {
     OP_EXTu2, /* R0 = (int)(unsigned short)R0 */
     OP_FTOI,  /* R0 = (int)F0 */
     OP_ITOF,  /* F0 = (float/double)R0 */
+    OP_ITOG,  /* G0 = (float/double)R0 */
 
     /* ===============================================================
      * ARCHITECTURE NOTE - floating-point storage format:
@@ -1767,11 +1857,17 @@ typedef enum {
     OP_LDG4m, /* G = *(float*)imm */
     OP_LDF8m, /* F = *(double*)imm */
     OP_LDG8m, /* G = *(double*)imm */
-    
+    OP_LDF4i, /* F = *(float*)slot (pointer held in stack slot, +2) */
+    OP_LDG4i, /* G = *(float*)slot (pointer held in stack slot, +2) */
+    OP_LDF8i, /* F = *(double*)slot (narrowed) */
+    OP_LDG8i, /* G = *(double*)slot (narrowed) */
+
     OP_STF4,  /* slot = F (own-slot value, as float) */
     OP_STF8,  /* slot = F (own-slot value, as double; widened) */
     OP_STF4m, /* *(float*)slot-or-symbol = F */
     OP_STF8m, /* *(double*)slot-or-symbol = F (widened) */
+    OP_STF4i, /* *(float*)slot = F (pointer held in stack slot, +2) */
+    OP_STF8i, /* *(double*)slot = F (widened) */
     
     /* operations */
     OP_FADD,     /* F = G + F */
@@ -1899,7 +1995,8 @@ static const char *to8_opcode_name(to8_opcode op)
     case OP_EXT2:  return "EXT2";
     case OP_EXTu1: return "EXTu1"; 
     case OP_EXTu2: return "EXTu2";
-    case OP_ITOF:  return "ITOF"; 
+    case OP_ITOF:  return "ITOF";
+    case OP_ITOG:  return "ITOG";
     case OP_FTOI:  return "FTOI";
     
     case OP_LDFi: return "LDFi"; case OP_LDGi: return "LDGi";
@@ -1907,8 +2004,11 @@ static const char *to8_opcode_name(to8_opcode op)
     case OP_LDF8: return "LDF8"; case OP_LDG8: return "LDG8";
     case OP_LDF4m: return "LDF4m"; case OP_LDG4m: return "LDG4m";
     case OP_LDF8m: return "LDF8m"; case OP_LDG8m: return "LDG8m";
+    case OP_LDF4i: return "LDF4i"; case OP_LDG4i: return "LDG4i";
+    case OP_LDF8i: return "LDF8i"; case OP_LDG8i: return "LDG8i";
     case OP_STF4: return "STF4"; case OP_STF8: return "STF8";
     case OP_STF4m: return "STF4m"; case OP_STF8m: return "STF8m";
+    case OP_STF4i: return "STF4i"; case OP_STF8i: return "STF8i";
     
     case OP_FMOV: return "FMOV";
     case OP_FSCALEi: return "FSCALEi";
@@ -2160,20 +2260,26 @@ static void out_int16(int v)
 
     out_str(hex_len < dec_len || hex_len == dec_len && (uv&0x8000) ? hex : dec);
 }
-/* render little-endian float with 2 big-endian words */
+/* Render IEEE float as two 16-bit words so that the byte sequence in
+   6809 memory is BIG-ENDIAN IEEE - the VM's opLDFb/opLDGb read inline
+   operands with LDD ,Y (big-endian), the same layout FDB stores and
+   the same layout the symmetric opSTF4/opLDF4 use for slots. 1.6f
+   (LE bytes CD,CC,CC,3F) renders as "$3fcc,$cccd". */
 static void out_float(float v) {
     unsigned char *t = (unsigned char*)&v;
-    out_int16(t[0]*256+t[1]); out_char(',');
-    out_int16(t[2]*256+t[3]);
+    out_int16(t[3]*256+t[2]); out_char(',');
+    out_int16(t[1]*256+t[0]);
 }
-/* render little-endian double with 4 big-endian words */
+/* render IEEE double as four big-endian-ordered 16-bit words (same
+   rule as out_float; currently unused - ARG_FIMM only carries 32-bit
+   float immediates - kept consistent for the day LDGi needs it) */
 static void out_double(double v) {
     unsigned char *t = (unsigned char*)&v;
-    out_int16(t[0]*256+t[1]); out_char(',');
-    out_int16(t[2]*256+t[3]); out_char(',');
-    out_int16(t[4]*256+t[5]); out_char(',');
-    out_int16(t[6]*256+t[7]);
-}       
+    out_int16(t[7]*256+t[6]); out_char(',');
+    out_int16(t[5]*256+t[4]); out_char(',');
+    out_int16(t[3]*256+t[2]); out_char(',');
+    out_int16(t[1]*256+t[0]);
+}
 static void out_tab(void)
 {
     int next = ((g_col / 8) + 1) * 8;
@@ -2550,10 +2656,13 @@ static void slot_comment(char *out, size_t outsz, to8_opcode op, const char *des
     case OP_UCMP: snprintf(out, outsz, "R0 = sign(R0 -u %s)", desc); return;
     case OP_LDF4: case OP_LDF8: snprintf(out, outsz, "F = %s", desc); return;
     case OP_LDG4: case OP_LDG8: snprintf(out, outsz, "G = %s", desc); return;
-    case OP_LDF4m: case OP_LDF8m: snprintf(out, outsz, "F = *%s", desc); return;
-    case OP_LDG4m: case OP_LDG8m: snprintf(out, outsz, "G = *%s", desc); return;
+    case OP_LDF4m: case OP_LDF8m:
+    case OP_LDF4i: case OP_LDF8i: snprintf(out, outsz, "F = *%s", desc); return;
+    case OP_LDG4m: case OP_LDG8m:
+    case OP_LDG4i: case OP_LDG8i: snprintf(out, outsz, "G = *%s", desc); return;
     case OP_STF4: case OP_STF8: snprintf(out, outsz, "%s = F", desc); return;
-    case OP_STF4m: case OP_STF8m: snprintf(out, outsz, "*%s = F", desc); return;
+    case OP_STF4m: case OP_STF8m:
+    case OP_STF4i: case OP_STF8i: snprintf(out, outsz, "*%s = F", desc); return;
     case OP_PUSH: snprintf(out, outsz, "push %s", desc); return;
     case OP_CALL: snprintf(out, outsz, "call *%s", desc); return;
     case OP_LD1: case OP_LDu1: case OP_LD2: case OP_LDu2: case OP_LD4:
@@ -2624,6 +2733,7 @@ static const char *bare_comment(to8_opcode op)
     case OP_LDu2r: return "R0 = (int)(unsigned short)*(short*)R0";
     case OP_LD4r: return "R0 = *(int*)R0";
     case OP_ITOF: return "R0 -> F0 (int to float)";
+    case OP_ITOG: return "R0 -> G0 (int to float)";
     case OP_FTOI: return "F0 -> R0 (float to int)";
     case OP_SEQ: return "R0 = (== ? 1 : 0)";
     case OP_SNE: return "R0 = (!= ? 1 : 0)";
@@ -3017,12 +3127,11 @@ static int to8_try_read_float_const(Sym *sym, int bt, double *out_val)
  * =================================================================== */
 /* Loads a float/double SValue's addressing mode (VT_LOCAL / VT_LLOCAL /
  * VT_CONST) into either F (want_g=0) or G (want_g=1). Shared by
- * load()'s TREG_F0 branch and gen_opf()'s left-operand load - the
+ * load()'s TREG_F0 branch and gen_opf()'s operand loads. The
  * "not VT_LVAL" fallback (symbol/local address-of quirk, and the
- * OP_ITOF int->float conversion path) only ever applies to F: G is
- * populated exclusively from a genuine memory value, since gen_opf()
- * only ever calls this on an already float-typed operand's location,
- * never a bare register/conversion case. */
+ * lazy int->float conversion - gen_cvt_itof() emits nothing, a
+ * promoted int stays in R0 typed float) converts from R0: OP_ITOF
+ * to F, OP_ITOG to G (v8.35.7). */
 static void to8_load_fg(SValue *sv, int bt, int want_g)
 {
     int v = sv->r & VT_VALMASK;
@@ -3031,13 +3140,15 @@ static void to8_load_fg(SValue *sv, int bt, int want_g)
                                : (bt == VT_FLOAT ? OP_LDF4  : OP_LDF8);
     to8_opcode deref = want_g ? (bt == VT_FLOAT ? OP_LDG4m : OP_LDG8m)
                                : (bt == VT_FLOAT ? OP_LDF4m : OP_LDF8m);
+    to8_opcode derefi = want_g ? (bt == VT_FLOAT ? OP_LDG4i : OP_LDG8i)
+                               : (bt == VT_FLOAT ? OP_LDF4i : OP_LDF8i);
     to8_opcode imm   = want_g ? OP_LDGi : OP_LDFi;
 
     if (sv->r & VT_LVAL) {
         if (v == VT_LOCAL) {
             e_op_slot(own, fc);
         } else if (v == VT_LLOCAL) {
-            e_op_slot(deref, fc);
+            e_op_slot(derefi, fc);
         } else if (v == VT_CONST) {
             if (bt == VT_FLOAT) {
                 double fval;
@@ -3051,7 +3162,7 @@ static void to8_load_fg(SValue *sv, int bt, int want_g)
         } else if (v < VT_CONST) {
             int temp = to8_temp_alloc(4, 4);
             e_op_slot(OP_ST, temp);
-            e_op_slot(deref, temp);
+            e_op_slot(derefi, temp);
             to8_temp_free(temp, 4, 4);
         } else {
             tcc_error("TO8: unsupported float load addressing mode (v=%#x)", v);
@@ -3070,6 +3181,8 @@ static void to8_load_fg(SValue *sv, int bt, int want_g)
             e_op_slot(own, fc);
         else
             e_op(OP_ITOF);
+    } else if (v == TREG_R0) {
+        e_op(OP_ITOG); /* lazy int->float: R0 (raw int) -> G */
     } else {
         tcc_error("TO8: internal error - to8_load_fg(want_g=1) called "
                   "on an unsupported non-lvalue operand (v=%#x)", v);
@@ -3176,19 +3289,29 @@ void store(int r, SValue *v)
     bt &= ~(VT_VOLATILE | VT_CONSTANT);
     stop = to8_byte_suffix_st(bt);
 
+    /* v8.35.7 lazy conversion: a float-typed value still in R0 is a
+     * parked raw int (floats live in F0). Convert before storing so
+     * a spill (save_reg_upstack -> store(TREG_R0, ...)) saves the
+     * float, not the raw int bits. */
+    if (r == TREG_R0 && (bt == VT_FLOAT || bt == VT_DOUBLE)) {
+        e_op(OP_ITOF);
+        r = TREG_F0;
+    }
+
     if (r == TREG_F0) {
         to8_opcode st = (bt == VT_FLOAT) ? OP_STF4 : OP_STF8;
         to8_opcode stm = (bt == VT_FLOAT) ? OP_STF4m : OP_STF8m;
+        to8_opcode stmi = (bt == VT_FLOAT) ? OP_STF4i : OP_STF8i;
         if (fr == VT_LOCAL) {
             e_op_slot(st, fc);
         } else if (fr == VT_LLOCAL) {
-            e_op_slot(stm, fc);
+            e_op_slot(stmi, fc);
         } else if (fr == VT_CONST) {
             e_op_addr(stm, v->sym, fc);
         } else if (fr < VT_CONST) {
             int temp = to8_temp_alloc(4, 4);
             e_op_slot(OP_ST, temp);
-            e_op_slot(stm, temp);
+            e_op_slot(stmi, temp);
             to8_temp_free(temp, 4, 4);
         } else {
             tcc_error("TO8: unsupported float store addressing mode (fr=%#x)", fr);
@@ -3204,22 +3327,22 @@ void store(int r, SValue *v)
         e_op_addr(to8_byte_suffix_st_global(bt), v->sym, fc);
     } else if (v->r & VT_LVAL) {
         /*
-         * L'adresse de destination est representee par `fr`.
+         * The destination address is described by `fr`.
          *
-         * Cas critique a un seul registre :
-         * si fr == TREG_R0, R0 contenait l'adresse a l'entree,
-         * mais contient maintenant la valeur a ecrire apres load(r, vtop).
-         * fc est le slot ou TCC a spillee cette adresse.
+         * Single-register critical case:
+         * if fr == TREG_R0, R0 held the address on entry,
+         * but now holds the value to write after load(r, vtop).
+         * fc is the slot where TCC spilled that address.
          */
         if (fr == TREG_R0) {
             /*
-             * R0 contient déjà la VALEUR à écrire (load(r, vtop) l'y a placée
-             * ci-dessus). fc contient déjà l'ADRESSE destination (backup fiable
-             * fait par save_reg_upstack avant que R0 ne soit réutilisé).
-             * Sémantique ST1/ST2/ST4 : *(type*)slot_arg = R0.
-             * R0 et fc sont donc DÉJÀ dans la position correcte - aucun temp
-             * n'est nécessaire, contrairement à la version précédente qui
-             * inversait valeur et adresse.
+             * R0 already holds the VALUE to write (load(r, vtop) put it
+             * there just above). fc already holds the destination ADDRESS
+             * (a reliable backup made by save_reg_upstack before R0 gets
+             * reused). ST1/ST2/ST4 semantics: *(type*)slot_arg = R0.
+             * R0 and fc are therefore ALREADY in the correct position -
+             * no temp needed, unlike the previous version which swapped
+             * value and address.
              */
             e_op_slot(stop, fc);
         } else {
@@ -3552,17 +3675,17 @@ void gen_opi(int op)
      * R0 holds the left operand and +,*,&,|^ ignore operand order:
      * "R0 = R0 + c0" is a single ADDi. Kills the whole
      * pre-spill + const-load + spill-and-reload dance:
-     *   ST pre ; LDi c0 ; ST tmp ; LD pre ; ADD tmp  (5 émises, 1 morte)
+     *   ST pre ; LDi c0 ; ST tmp ; LD pre ; ADD tmp  (5 emitted, 1 dead)
      * becomes:
      *   ADDi c0
-     * Symétrique du fast path v7.39.0 ci-dessus, qui ne couvre que les
-     * NON-commutatifs (où R0=gauche est une obligation, pas un luxe). 
+     * Mirror of the v7.39.0 fast path above, which only covers the
+     * NON-commutative ops (where R0=left is an obligation, not a luxury).
      */
      if (v0_is_const && v1 == TREG_R0 && to8_is_commutative(op)) {
          to8_opcode slot_op, imm_op;
          if (to8_get_arith_ops(op, &slot_op, &imm_op) < 0) { vpop(); vpop(); return; }
          vpop();                 /* drop the constant right operand */
-         e_op_imm(imm_op, c0);   /* R0 += c0 — no pre-spill, no spill-and-reload */
+         e_op_imm(imm_op, c0);   /* R0 += c0 - no pre-spill, no spill-and-reload */
          vtop->r = TREG_R0;
          vtop->r2 = VT_CONST;
          return;
@@ -3585,14 +3708,14 @@ void gen_opi(int op)
     if (v1 == TREG_R0) {
         int pre_spill = to8_temp_alloc(4, 4);
         
-        /* R0 contient l'opérande gauche : le sauver avant gv(RC_INT),
-        qui va charger et donc écraser R0 avec l'opérande droit. */
+        /* R0 holds the left operand: save it before gv(RC_INT),
+        which will load and thus overwrite R0 with the right operand. */
         e_op_slot(OP_ST, pre_spill);
         
         /*
-        * Important : le SValue de gauche doit maintenant décrire
-        * son emplacement réel. Sinon les branches suivantes croient
-        * encore que le gauche est dans R0.
+        * Important: the left SValue must now describe its real
+        * location. Otherwise the branches below still believe
+        * the left operand is in R0.
         */
         vtop[-1].r = VT_LOCAL;
         vtop[-1].r2 = VT_CONST;
@@ -3604,7 +3727,7 @@ void gen_opi(int op)
     
     gv(RC_INT);
     
-    /* gv() peut avoir modifié/spillé des entrées du vstack : relire l'état réel. */
+    /* gv() may have modified/spilled vstack entries: re-read the real state. */
     v1 = vtop[-1].r & VT_VALMASK;
     c1 = vtop[-1].c.i;
 #endif 
@@ -3783,7 +3906,6 @@ void gen_opf(int op)
 
     gv(RC_FLOAT); /* forces the RIGHT operand (vtop) into F */
     bt = vtop->type.t & VT_BTYPE;
-
     if (is_cmp) {
         if (!left_was_f0)
             to8_load_fg(&vtop[-1], bt, 1);
@@ -3817,7 +3939,16 @@ void gen_opf(int op)
  * Type conversions
  * =================================================================== */
 
-void gen_cvt_itof(int t) { e_op(OP_ITOF); }
+void gen_cvt_itof(int t)
+{
+    /* lazy (v8.35.7): conversion deferred to load - OP_ITOF to F,
+     * OP_ITOG to G. Exception: an int lvalue (local/global/struct)
+     * has not been evaluated into R0 yet - gen_cast() in tccgen.c
+     * only retags its type, so materialize the raw int into R0 first.
+     * Otherwise the load paths would read int storage as float. */
+    if (vtop->r & VT_LVAL)
+        gv(RC_INT);
+}
 void gen_cvt_ftoi(int t) { e_op(OP_FTOI); }
 void gen_cvt_ftof(int t) { /* precision change placeholder */ }
 
@@ -4043,11 +4174,13 @@ static int to8_writes_r0(const to8_line *ln)
     case OP_PUSHr:                                          /* NEW */
     case OP_JEQ: case OP_JNE: case OP_JLT:                  /* NEW */
     case OP_JGT: case OP_JLE: case OP_JGE:                  /* NEW */
-    case OP_FMOV: case OP_ITOF:
+    case OP_FMOV: case OP_ITOF: case OP_ITOG:
     case OP_LDFi: case OP_LDGi:
     case OP_LDF4: case OP_LDG4: case OP_LDF8: case OP_LDG8:
     case OP_LDF4m: case OP_LDG4m: case OP_LDF8m: case OP_LDG8m:
+    case OP_LDF4i: case OP_LDG4i: case OP_LDF8i: case OP_LDG8i:
     case OP_STF4: case OP_STF8: case OP_STF4m: case OP_STF8m:
+    case OP_STF4i: case OP_STF8i:
     case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV:
     case OP_FSCALEi:
         return 0;
@@ -4066,7 +4199,7 @@ static int to8_reads_r0(const to8_line *ln)
     case OP_PUSHr:
     case OP_JEQ: case OP_JNE: case OP_JLT:
     case OP_JGT: case OP_JLE: case OP_JGE:
-    case OP_ITOF:
+    case OP_ITOF: case OP_ITOG:
         return 1;
     default:
         return 0;
@@ -4218,8 +4351,11 @@ static int to8_peephole_dead_r0_load(void)
                 scan->op == OP_LDF8 || scan->op == OP_LDG8 ||
                 scan->op == OP_LDF4m || scan->op == OP_LDG4m ||
                 scan->op == OP_LDF8m || scan->op == OP_LDG8m ||
+                scan->op == OP_LDF4i || scan->op == OP_LDG4i ||
+                scan->op == OP_LDF8i || scan->op == OP_LDG8i ||
                 scan->op == OP_STF4 || scan->op == OP_STF8 ||
                 scan->op == OP_STF4m || scan->op == OP_STF8m ||
+                scan->op == OP_STF4i || scan->op == OP_STF8i ||
                 scan->op == OP_FMOV || scan->op == OP_FSCALEi ||
                 scan->op == OP_FADD || scan->op == OP_FSUB ||
                 scan->op == OP_FMUL || scan->op == OP_FDIV)
@@ -4349,30 +4485,29 @@ static int to8_peephole_commute(void)
 }
 
 /* ===================================================================
- * v7.26.0: to8_peephole_op2() - fusionne "LD slotA ; OP slotB" en un
- * seul "OP2 slotA,slotB" (R0 = slotA op slotB), en supprimant le LD.
+ * v7.26.0: to8_peephole_op2() - fuses "LD slotA ; OP slotB" into a
+ * single "OP2 slotA,slotB" (R0 = slotA op slotB), dropping the LD.
  *
- * Justification: R0 est un accumulateur unique, sans autre lecteur
- * entre deux instructions consecutives. Quand un simple "LD slotA"
- * est immediatement suivi d'un "OP slotB" a un seul slot, la valeur
- * que le LD vient d'ecrire dans R0 ne sert QU'A UNE SEULE CHOSE -
- * etre l'operande gauche de ce OP - puis est immediatement ecrasee
- * par le resultat. Ce LD est donc du pur gaspillage : une valeur est
- * recopiee de la memoire vers R0 seulement pour etre relue l'instruction
- * d'apres et aussitot detruite. OP2 permet au futur generateur 6809 reel
- * de lire slotA directement dans le registre dont il a besoin, sans
- * ce detour inutile par "R0 contient une copie de slotA".
+ * Rationale: R0 is a single accumulator with no other reader between
+ * two consecutive instructions. When a plain "LD slotA" is immediately
+ * followed by a single-slot "OP slotB", the value the LD just wrote
+ * into R0 serves ONE PURPOSE ONLY - being the left operand of that
+ * OP - then is immediately overwritten by the result. That LD is pure
+ * waste: a value is copied from memory to R0 only to be read back one
+ * instruction later and promptly destroyed. OP2 lets the future real
+ * 6809 generator read slotA straight into the register it needs,
+ * without this useless detour through "R0 holds a copy of slotA".
  *
- * Securite: seul `nxt` (le OP) doit etre `!is_target`, PAS `cur` (le
- * LD) - si l'execution saute directement sur `cur`, le LD s'execute
- * puis on enchaine normalement sur le OP, comme avant fusion. Mais si
- * un saut pouvait atterrir sur `nxt` (en sautant le LD), R0 contiendrait
- * autre chose a cet instant, et fusionner substituerait silencieusement
- * "slotA" comme s'il avait ete charge - donc `nxt` ne doit JAMAIS etre
- * une cible de saut. C'est exactement le meme raisonnement que
- * to8_peephole_ld_deref() (v7.24.0) plus haut.
+ * Safety: only `nxt` (the OP) must be `!is_target`, NOT `cur` (the
+ * LD) - if execution jumps straight onto `cur`, the LD runs then
+ * falls through to the OP normally, as before the fusion. But if a
+ * jump could land on `nxt` (skipping the LD), R0 would hold something
+ * else at that point, and fusing would silently substitute "slotA"
+ * as if it had been loaded - so `nxt` must NEVER be a jump target.
+ * This is exactly the same reasoning as to8_peephole_ld_deref()
+ * (v7.24.0) above.
  *
- * DIV/MOD sont exclus via to8_op2_variant() - voir son commentaire.
+ * DIV/MOD are excluded via to8_op2_variant() - see its comment.
  * =================================================================== */
 static int to8_peephole_op2(void)
 {
@@ -4775,6 +4910,8 @@ static to8_opcode to8_g_counterpart(to8_opcode f_op)
     case OP_LDF8:  return OP_LDG8;
     case OP_LDF4m: return OP_LDG4m;
     case OP_LDF8m: return OP_LDG8m;
+    case OP_LDF4i: return OP_LDG4i;
+    case OP_LDF8i: return OP_LDG8i;
     default:       return OP_NOP; /* not an F-load opcode */
     }
 }
@@ -4784,6 +4921,7 @@ static int to8_stops_fmov_scan(to8_opcode op)
     switch (op) {
     case OP_LDFi_0: case OP_LDGi_0:
     case OP_LDFi: case OP_LDF4: case OP_LDF8: case OP_LDF4m: case OP_LDF8m:
+    case OP_LDF4i: case OP_LDF8i:
     case OP_FADD: case OP_FSUB: case OP_FMUL: case OP_FDIV:
     case OP_FSCALEi: case OP_ITOF:
     case OP_CALL: case OP_CALLm: case OP_CALLr:
@@ -4818,7 +4956,8 @@ static int to8_peephole_useless_ldf(void)
 
         if (cur->op == OP_LDFi || cur->op == OP_LDF4 ||
             cur->op == OP_LDF8 || cur->op == OP_LDF4m ||
-            cur->op == OP_LDF8m) {
+            cur->op == OP_LDF8m || cur->op == OP_LDF4i ||
+            cur->op == OP_LDF8i) {
             if (last_f_load && to8_same_float_load(cur, last_f_load)) {
                 to8_unlink(cur);
                 changed = 1;
@@ -4832,7 +4971,8 @@ static int to8_peephole_useless_ldf(void)
 
         if (cur->op == OP_LDGi || cur->op == OP_LDG4 ||
             cur->op == OP_LDG8 || cur->op == OP_LDG4m ||
-            cur->op == OP_LDG8m) {
+            cur->op == OP_LDG8m || cur->op == OP_LDG4i ||
+            cur->op == OP_LDG8i) {
             if (last_g_load && to8_same_float_load(cur, last_g_load)) {
                 to8_unlink(cur);
                 changed = 1;
@@ -4851,7 +4991,7 @@ static int to8_peephole_useless_ldf(void)
             last_f_load = NULL;
             break;
         case OP_LDGi_0:
-        case OP_FMOV:
+        case OP_FMOV: case OP_ITOG:
             last_g_load = NULL;
             break;
         case OP_CALL: case OP_CALLm: case OP_CALLr:
@@ -5356,8 +5496,8 @@ void gfunc_prolog(Sym *func_sym)
     while ((sym = sym->next) != NULL) {
         size = type_size(&sym->type, &align);
         size = (size + TO8_STACK_ALIGN - 1) & ~(TO8_STACK_ALIGN - 1);
-        sym_push(sym->v & ~SYM_FIELD, &sym->type, VT_LOCAL | VT_LVAL, addr);  /* utilise D'ABORD */
-        addr += size;                                                        /* puis incrémente */
+        sym_push(sym->v & ~SYM_FIELD, &sym->type, VT_LOCAL | VT_LVAL, addr);  /* use FIRST */
+        addr += size;                                                        /* THEN increment */
     }
 
 #ifdef CONFIG_TCC_BCHECK
