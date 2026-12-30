@@ -411,12 +411,12 @@ struct config {
         int auto_trigger;
         struct run_stats stats[2];
 } conf;
-static iter_t right[HEIGHT];
-enum stripe_phase { PH_SCAN = 0, PH_SIDE = 1, PH_CHECK = 2, PH_FILL = 3, PH_LAST1 = 4 };
+enum stripe_phase { PH_SCAN = 0, PH_SIDE = 1, PH_CHECK = 2, PH_FILL = 3, PH_LAST1 = 4, PH_INIT = 5 };
 struct stripe_state {
-        int started, done, init_idx, next_x, bx, bw, y, prev_idx, phase;
+        int started, done, next_x, bx, bw, y, prev_idx, phase;
         int col, yu, yf, v, check_v, fill_y;
         f8p24 cr, ci, ciF, cr_base, ci_base;
+        iter_t right[HEIGHT];
 } ss;
 struct sample_state { int started, done; unsigned rng; } sm;
 static int g_tours;   /* iterate() tour accumulator */
@@ -586,10 +586,11 @@ int line_uniform(f8p24 cr, f8p24 ci, int bx, int bw, int y, iter_t *right) {
 }
 
 static void reset_stripe(void) {
-        ss.started = 1; ss.done = 0; ss.init_idx = HEIGHT; ss.next_x = WIDTH;
+        ss.started = 1; ss.done = 0; ss.next_x = WIDTH;
         ss.cr_base = conf.cr_min + conf.cr_rng; ss.ci_base = conf.ci_min;
         ss.bx = WIDTH; ss.bw = 0; ss.y = HEIGHT; ss.prev_idx = HEIGHT;
-        ss.phase = PH_SCAN; ss.col = -1; ss.check_v = -1; ss.v = -1;
+        ss.ci = ss.ci_base;   /* seed: PH_INIT walks ci upward */
+        ss.phase = PH_INIT; ss.col = -1; ss.check_v = -1; ss.v = -1;
 }
 /* cr_base/ci_base/ciF stay in ss (touched once per stripe, not per line);
    ss.v and ss.check_v are write-only (never read back): not saved. */
@@ -613,7 +614,7 @@ static void reset_stripe(void) {
 static int mandel_stripe(void) {
         const int one = 1;
         const f8p24 step_y = conf.ci_dlt, step_x = conf.cr_dlt;
-        int init_idx = ss.init_idx, next_x = ss.next_x;
+        int next_x = ss.next_x;
         int bx = ss.bx, bw = ss.bw, y = ss.y, prev_idx = ss.prev_idx;
         int phase = ss.phase;
         int col = ss.col, yu = ss.yu, yf = ss.yf;
@@ -622,11 +623,12 @@ static int mandel_stripe(void) {
         f8p24 cr = ss.cr, ci = ss.ci;
         if(done) return 0;
         for(;;) {
-                if(init_idx>0) {
-                        init_idx -= one; old = init_idx;
-                        right[old] = iterate(ss.cr_base + step_x, ss.ci_base + (HEIGHT-old)*step_y);
-                        if(!init_idx) STRIPE_NEXT;
-                } else switch(phase) {
+                switch(phase) {
+                case PH_INIT:
+                        ci += step_y; y -= one;
+                        ss.right[y] = iterate(ss.cr_base + step_x, ci);
+                        if(!y) STRIPE_NEXT;
+                        break;
                 case PH_LAST1:
                         ci += step_y; y -= one;
                         v = iterate(cr, ci);
@@ -635,7 +637,7 @@ static int mandel_stripe(void) {
                         break;
                 case PH_SCAN:
                         ci += step_y; y -= one; prev_idx -= one;
-                        col = line_uniform(cr, ci, bx, bw, y, &right[prev_idx]);
+                        col = line_uniform(cr, ci, bx, bw, y, &ss.right[prev_idx]);
                         if(col>=0 && y) { yu = y; phase = PH_SIDE; }
                         else if(!y) STRIPE_NEXT;
                         break;
@@ -643,7 +645,7 @@ static int mandel_stripe(void) {
                         y -= one; ci += step_y;
                         v = iterate(cr + (one-bw)*step_x, ci);
                         plot_iter(bx, y, v);
-                        prev_idx -= one; old = right[prev_idx]; right[prev_idx] = v;
+                        prev_idx -= one; old = ss.right[prev_idx]; ss.right[prev_idx] = v;
                         if((v-col) || (v-old)) {
                                 yf = y; ss.ciF = ci; phase = PH_CHECK;
                         } else if(!y) {
@@ -666,7 +668,7 @@ static int mandel_stripe(void) {
                 v = conf.last_key;
                 if(v) { conf.last_key = 0; break; }
         }
-        ss.started = one; ss.done = done; ss.init_idx = init_idx; ss.next_x = next_x;
+        ss.started = one; ss.done = done; ss.next_x = next_x;
         ss.bx = bx; ss.bw = bw; ss.y = y; ss.prev_idx = prev_idx; ss.phase = phase;
         ss.col = col; ss.yu = yu; ss.yf = yf;
         ss.fill_y = fill_y;
