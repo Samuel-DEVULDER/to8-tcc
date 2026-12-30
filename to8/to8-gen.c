@@ -1,8 +1,16 @@
 /* TO8 backend for TCC - single-register pseudo-ASM generator.
  *
- * Version : 8.35.8 (slot-indirect float memory ops LDF/LDG/STF *4i/*8i)
+ * Version : 8.35.9 (VM ITOF/ITOG: SUBB #160+NEGB instead of PSHS/lda/suba)
  *
  * Changelog:
+ * - v8.35.9 VM MICRO-OPT (to8-vm.asm opITOFe/opITOGe): the MBF
+ *   exponent computation "160 - shift count" was done via the stack
+ *   ("pshs b / lda #160 / suba ,s+", 6 bytes, ~15 cycles - the comment
+ *   claimed 6809 lacks SBA, but a reverse subtract needs no A at all):
+ *   now "subb #160 / negb / stb FACEXP|ARGEXP" (3 bytes, 4 cycles).
+ *   B is dead after the store (rounding + mantissa spill use A/D only),
+ *   so the result simply stays in B. Saves 3 bytes and ~11 cycles on
+ *   every int->float materialization in both FAC and ARG flavors.
  * - v8.35.8 CORRECTNESS FIX (slot-indirect float memory ops): the
  *   float ISA had NO slot-indirect variants. Any float load/store
  *   through a pointer held in a stack slot - p->field inside a
@@ -1625,7 +1633,7 @@ ST_FUNC void gen_be32_impl(int v);
 /* v8.34.1: stamped by to8_print_banner into every generated listing -
  * KEEP IN SYNC with the "Version :" line at the top of this file (the
  * v8.32.0..v8.34.0 bumps forgot it; see header changelog). */
-#define TO8_GEN_VERSION "8.35.8"
+#define TO8_GEN_VERSION "8.35.9"
 
 /* must be defined before gfunc_prolog/epilog call them */
 ST_FUNC void gen_bounds_prolog(void) {}

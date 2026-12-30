@@ -1516,10 +1516,9 @@ opITOFz lda     <R0hi
         rol     <R0hi
         incb
         bra     opITOFz
-opITOFe pshs    b               ; c6809 lacks SBA: A = 160 - B via stack
-        lda     #160
-        suba    ,s+
-        sta     FACEXP
+opITOFe subb    #160            ; b = b - 160 ...
+        negb                    ; ... then negate: b = 160 - shift count
+        stb     FACEXP
         lda     <R0lo+1         ; dropped byte -> round to nearest
         anda    #$80
         beq     opITOFm
@@ -1567,10 +1566,9 @@ opITOGz lda     <R0hi
         rol     <R0hi
         incb
         bra     opITOGz
-opITOGe pshs    b               ; c6809 lacks SBA: A = 160 - B via stack
-        lda     #160
-        suba    ,s+
-        sta     ARGEXP
+opITOGe subb    #160            ; b = b - 160 ...
+        negb                    ; ... then negate: b = 160 - shift count
+        stb     ARGEXP
         lda     <R0lo+1         ; dropped byte -> round to nearest
         anda    #$80
         beq     opITOGm
