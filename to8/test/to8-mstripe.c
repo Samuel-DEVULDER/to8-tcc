@@ -696,7 +696,7 @@ static void auto_bump(void) {
 }
 
 
-/* ── Interactive zoom selector ───────────────────────────────────────── */
+/* -- Interactive zoom selector ----------------------------------------- */
 
 static void xor_vline(int x, int y, int len) {
 #ifdef  __TO8__ 

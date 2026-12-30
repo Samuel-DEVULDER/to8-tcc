@@ -102,9 +102,9 @@ enum  {
 };
 
 void setPalette(void) {
-	setRGB8(0, 0x000000);  // noir = intérieur
+	setRGB8(0, 0x000000);  // black = interior
 	
-	// Dégradé électrique (1-15)
+	// Electric gradient (1-15)
 	setRGB8( 1, 0x000040);
 	setRGB8( 2, 0x000080);
 	setRGB8( 3, 0x004080);
@@ -147,15 +147,15 @@ void putu(unsigned t)  {
 #define FIX_FRAC 13 /* 8  = fast  13 = accurate */
 
 // --- 3 CONSTANTES UTILISATEUR (en float) ---
-#define CH      2.20f   // Hauteur de la fenêtre (CI_MAX - CI_MIN)
-#define CR_MIN -2.50f    // Gauche (réel minimum)
+#define CH      2.20f   // Window height (CI_MAX - CI_MIN)
+#define CR_MIN -2.50f    // Left edge (minimum real)
 #define CI_MIN -1.10f    // Bas (imaginaire minimum)
 
-// Conversion float → fixed-point à la compilation
+// float to fixed-point conversion at compile time
 #define FIX_ONE (1 << FIX_FRAC)
 #define F2FIX(f) ((int)((f) * FIX_ONE + 0.5))
 
-// --- Dimensions écran ---
+// --- Screen dimensions ---
 #define WIDTH  160
 #define HEIGHT 200
 
