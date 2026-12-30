@@ -1,8 +1,28 @@
 /* TO8 backend for TCC - single-register pseudo-ASM generator.
  *
- * Version : 8.35.9 (VM ITOF/ITOG: SUBB #160+NEGB instead of PSHS/lda/suba)
+ * Version : 8.35.10 (VM float ops preserve ARG across EXTRA ROM calls)
  *
  * Changelog:
+ * - v8.35.10 CORRECTNESS FIX (to8-vm.asm FLTOP wrapper): the ROM
+ *   binary float routines CLOBBER ARG. Empirically verified on the
+ *   real machine (TOJE trace + patch tests): ADDGO overwrites ARG
+ *   when operand exponents differ (in-place alignment shift),
+ *   SUBGO and DIVGO clobber ARG even at equal exponents, SQR uses
+ *   ARG as scratch; only MULTGO/NEGGO/FCMP stayed intact on the
+ *   tested pairs, and the EXTRAMON manual nowhere documents any
+ *   preservation guarantee. to8-gen.c's register model assumed "G
+ *   survives float ops" (e.g. for (a+b)*(a+b) the second (a+b)
+ *   reused G after the first FADD), so after any binary op the code
+ *   stream could read a corrupted G: value-dependent silent
+ *   breakage. First victim: to8-mflt.c iterate() - w2=(zr+zi)^2 was
+ *   recomputed with a clobbered ARG (cross term halved), giving
+ *   wrong orbits everywhere: ~600 interior-black pixels, 12x the
+ *   reference asymmetry, distorted boundary in BOTH stripe and
+ *   sample modes. Fix: opFADD/opFSUB/opFMUL/opFDIV now jmp to a
+ *   shared FLOP tail that saves/restores the 5-byte ARG contract
+ *   (EXP:HO:MO:LO + SGN) around the EXTRA call, via pshs/puls on S
+ *   (no scratch RAM, no register liveness assumptions). Cost ~65
+ *   cycles on ops already spending ~830 in the ROM, +19 VM bytes.
  * - v8.35.9 VM MICRO-OPT (to8-vm.asm opITOFe/opITOGe): the MBF
  *   exponent computation "160 - shift count" was done via the stack
  *   ("pshs b / lda #160 / suba ,s+", 6 bytes, ~15 cycles - the comment
@@ -1633,7 +1653,7 @@ ST_FUNC void gen_be32_impl(int v);
 /* v8.34.1: stamped by to8_print_banner into every generated listing -
  * KEEP IN SYNC with the "Version :" line at the top of this file (the
  * v8.32.0..v8.34.0 bumps forgot it; see header changelog). */
-#define TO8_GEN_VERSION "8.35.9"
+#define TO8_GEN_VERSION "8.35.10"
 
 /* must be defined before gfunc_prolog/epilog call them */
 ST_FUNC void gen_bounds_prolog(void) {}

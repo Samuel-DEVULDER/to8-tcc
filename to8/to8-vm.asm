@@ -1348,20 +1348,42 @@ opSTF8i pulu    b,y
 * ISA (to8-gen.c): FADD F=G+F, FSUB F=G-F, FMUL F=G*F, FDIV F=G/F,
 * result always in F (=FAC).
 
+* The ROM binary ops CLOBBER ARG (empirically verified, TOJE trace +
+* patch tests at the LDB immediate): ADDGO overwrites ARG when the
+* exponents differ (in-place alignment shift), SUBGO and DIVGO even
+* with equal exponents, SQR uses ARG as scratch. MULTGO/NEGGO/FCMP
+* stayed intact on the tested pairs, but the ROM nowhere documents
+* any preservation guarantee, and ADDGO's value-dependent clobber is
+* exactly the class of silent breakage the codegen cannot model on
+* anecdotes. So the VM owns the contract: all four binary ops below
+* save/restore the full 5-byte ARG (EXP:HO:MO:LO + SGN) around the
+* EXTRA call. Storage = the S stack (pshs/puls): no scratch RAM, no
+* register liveness assumptions (R1 stays untouched). Cost ~65 cycles
+* on ops that already spend ~830 in the ROM.
 opFADD  ldb     #54             ; EXTRA ADDGO: FAC = FAC + ARG (commut.)
-        jsr     >EXTRA
-        pulu    pc
+        jmp     >FLTOP
 
 opFSUB  ldb     #55             ; EXTRA SUBGO: FAC = ARG - FAC = G - F
-        jsr     >EXTRA
-        pulu    pc
+        jmp     >FLTOP
 
 opFMUL  ldb     #56             ; EXTRA MULTGO: FAC = ARG * FAC = G * F
-        jsr     >EXTRA
-        pulu    pc
+        jmp     >FLTOP
 
 opFDIV  ldb     #57             ; EXTRA DIVGO: FAC = ARG / FAC = G / F
+        jmp     >FLTOP
+
+* Shared tail: B holds the EXTRA routine number on entry (ldx/ldy/
+* lda/pshs do not touch B; the ROM preserves X,Y but may clobber A
+* and always returns B = error code - irrelevant here).
+FLTOP   ldx     ARGEXP          ; X = ARGEXP:ARGHO
+        ldy     ARGHO+1         ; Y = ARGMO:ARGLO
+        lda     ARGSGN          ; A = sign byte
+        pshs    a,x,y           ; save the 5-byte ARG contract on S
         jsr     >EXTRA
+        puls    a,x,y
+        sta     ARGSGN
+        stx     ARGEXP
+        sty     ARGHO+1
         pulu    pc
 
 * FSCALEi: F = F * 2^n, n = signed immediate byte. Add n to the biased
