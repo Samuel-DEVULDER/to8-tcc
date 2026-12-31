@@ -912,14 +912,18 @@ static void print_stats(void) {
  * le ENTER consomme ici ne basculera pas le mode stripe/sample. */
 static void help_screen(void) {
         puts("MANDELBROT - raccourcis clavier\r\n");
-        puts("ENTER   dessiner, valider le zoom\r\n");
+        puts("\r\nPendant le rendu:\r\n");
+        puts("ENTER   stripe/sample\r\n");
+        puts("STOP    ouvrir le zoom\r\n");
         puts("A       auto-iteration on/off\r\n");
-        puts("2       zoom pendant le rendu\r\n");
-        puts("ENTER   stripe/sample pendant le rendu\r\n");
-        puts("HOME,RAZ  vue initiale\r\n");
-        puts("zoom: 4/6/8/2 centre, +/- taille,\r\n");
-        puts("      ESC/STOP reprise, CTRL-C quitte\r\n");
-        puts("\r\n     ENTER pour lancer le dessin...\r\n");
+        puts("HOME,RAZ vue initiale\r\n");
+        puts("\r\nDans le zoom:\r\n");
+        puts("FLECHES deplacer le centre\r\n");
+        puts("+ / -   taille du cadre\r\n");
+        puts("ENTER   valider le zoom\r\n");
+        puts("ESC/STOP abandonner (reprend)\r\n");
+        puts("CTRL-C  quitter\r\n");
+        puts("\r\nENTER pour lancer le dessin...\r\n");
         { int c; for(;;) { while(!(c = GETC())); if(c==13) return; } }
 }
 void main(int ac,  char **av) {
