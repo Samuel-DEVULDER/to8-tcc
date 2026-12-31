@@ -316,7 +316,7 @@ int iterate(f8p24 cr, f8p24 ci) {
     const int one = 1;
     f8p24 zr = cr, zi = ci;
     int iter = conf.max_iter;
-    f8p24 m, zr2, zi2, w2;
+    f8p24 m, zr2, zi2, cross;
 
     if(KTST()) {
         int k = GETC();
@@ -328,8 +328,10 @@ int iterate(f8p24 cr, f8p24 ci) {
         zr2 = fsqr(zr);
         m   = zr2 + zi2;
 
-        w2  = fsqr(zr + zi);
-        zi = ci + (w2 - m);
+        /* classic cross form: zr*zi once + shift = 7 ROM calls/pass
+           (vs 10 with fsqr(zr+zi)), and no w2-m cancellation */
+        cross = zr * zi;
+        zi = ci + cross * 2.0f;
         zr = cr + (zr2 - zi2);
 
         iter -= one;
