@@ -56,6 +56,26 @@ git-pull-all:
 # keep the generated .asm (not an intermediate to be auto-deleted)
 .PRECIOUS: %.asm
 
+# Fixed-point build of the unified to8-mand.c (same file, -DF8P24).
+# Float mode uses the generic rule above:
+#   make to8/test/to8-mand.sap      -> float (default)
+#   make to8/test/to8-mand-fp.sap   -> fixed point (-DF8P24)
+to8/test/to8-mand-fp.asm: to8/test/to8-mand.c cross-to8 to8/to8-vm.asm
+	@echo "(main)main" >$@
+	@cat to8/to8-vm.asm >>$@
+	@echo "* start of code" >>$@
+	@echo "__start set *" >>$@
+	./to8-tcc $< -c -O -g -DF8P24 -o .$(shell basename "$*").o
+	@strings -n 2 '.$(shell basename "$*").o' | \
+	sed -n '/\* TO8 backend/,/\* --- end of asm ---/p' >> $@
+	@echo "	echo Code  size = &(*-__start) bytes (&((*-__start+1023)/1024) kb)" >>$@
+	@echo "__start set __start+0" >>$@
+	@echo "	echo Free  size = &($E000-*) bytes (&(($E000-*)/1024) kb)" >>$@
+	@echo " echo" >>$@
+	@echo "	echo Total size = &(*-init) bytes (&((*-init+1023)/1024) kb)" >>$@
+	@echo "	end	init" >>$@
+	@rm '.$(shell basename "$*").o'
+
 C6809=$(TOP)/to8/c6809/c6809$(EXESUF)
 %.bin: %.asm $(C6809)
 	$(C6809) -oOP $< $@
