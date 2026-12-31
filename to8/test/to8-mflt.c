@@ -736,8 +736,27 @@ static void print_stats(void) {
         puts(" calc: "); putu32(conf.stats[MODE_SAMPLE].n_iter); puts("\r\n");
         puts("iter: "); putu32(conf.max_iter); puts("\r\n");
 }
+/* Raccourcis clavier, puis ENTER pour lancer le dessin. Les autres
+ * touches sont avalees (la touche de boot reste dans le tampon) :
+ * le ENTER consomme ici ne basculera pas le mode stripe/sample. */
+static void help_screen(void) {
+        puts("MANDELBROT - raccourcis clavier\r\n");
+        puts("ENTER   dessiner, valider le zoom\r\n");
+        puts("A       auto-iteration on/off\r\n");
+        puts("2       zoom pendant le rendu\r\n");
+        puts("ENTER   stripe/sample pendant le rendu\r\n");
+        puts("HOME,RAZ  vue initiale\r\n");
+        puts("zoom: 4/6/8/2 centre, +/- taille,\r\n");
+        puts("      ESC/STOP reprise, CTRL-C quitte\r\n");
+        puts("\r\n     ENTER pour lancer le dessin...\r\n");
+        { int c; for(;;) { while(!(c = GETC())); if(c==13) return; } }
+}
 void main(int ac,  char **av) {
         int k;
+        /* force le texte 40 colonnes: le mode laisse par le boot n'est
+         * pas garanti (l'aide doit etre lisible, pas rendue en bitmap) */
+        GFX(GFX_MODE_40); PAPER(0); INK(8); CLS();
+        help_screen();
         init_gfx();
         conf.mode = MODE_STRIPE; conf.auto_iter = 0;
         conf.near_count = 0; conf.auto_trigger = 0; conf.last_key = 0;
@@ -771,6 +790,7 @@ void main(int ac,  char **av) {
                         pause_timing(); home(); reset_renderers(); CLS(); start_timing();
                 } else if(k==65 || k==97) {
                         conf.auto_iter = !conf.auto_iter; conf.near_count = 0;
+                        BEEP();
                 }
         }
         print_stats();
