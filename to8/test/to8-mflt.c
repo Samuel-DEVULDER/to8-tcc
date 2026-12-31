@@ -339,7 +339,10 @@ int iterate(f8p24 cr, f8p24 ci) {
     // float FIX_FOUR+1 would be a real 5.0f escape radius.
     } while (iter && m < FIX_FOUR);
 
-    if(conf.auto_iter && !(iter-one)) {
+    // near-boundary window: escaped within the last 10 iterations. The
+    // old razor `!(iter-one)` (exactly max_iter-1 passes) matched 0 pixels
+    // at the home view - auto_iter never fired.
+    if(conf.auto_iter && iter && iter<=10) {
         conf.near_count += one;
         if(conf.near_count>20) conf.auto_trigger = 1;
     }
