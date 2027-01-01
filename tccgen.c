@@ -2516,7 +2516,7 @@ static void gen_opic(int op)
 
 #if defined TCC_TARGET_X86_64 || defined TCC_TARGET_I386 || defined TCC_TARGET_ARM64
 # define gen_negf gen_opf
-#elif defined TCC_TARGET_ARM
+#elif defined TCC_TARGET_ARM || defined TCC_TARGET_TO8
 void gen_negf(int op)
 {
     /* arm will detect 0-x and replace by vneg */

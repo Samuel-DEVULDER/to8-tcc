@@ -1469,6 +1469,12 @@ jpLDi1  jmp     <opLDi_1
 * EXTRAMON FIXER only knows 16-bit BASIC ints, not our 32-bit R0.
 * value = mantissa24 * 2^(FACEXP-152) (24-bit explicit-1 mantissa);
 * shift it into place, cap the count, apply the sign at the end.
+ * R0 is preloaded mantissa24 << 8 (bytes HO,MO,LO,00), so the
+ * exponent offset is 160 (= 152 + 8), the mirror of opITOF's
+ * "subb #160". Was #152: every (int)float came out 256x too big
+ * ((int)2.7f -> 691, (int)3.7f -> 947; caught on TOJE, alignbug
+ * ftoint.c, after gen_cvt_ftoi finally made float->int casts
+ * executable at all).
 opFTOI  lda     FACEXP
         bne     opFTOI1
         clrb                    ; FACEXP==0 -> 0 (ROM zero marker)
@@ -1481,7 +1487,7 @@ opFTOI1 ldd     FACHO           ; 24-bit mantissa into R0 = $00mm:mm:m0
         clrb
         std     <R0lo
         lda     FACEXP
-        suba    #152            ; A = k (signed)
+        suba    #160            ; A = k (signed); R0 = mantissa24 << 8
         bpl     opFTOIl
         nega                    ; right shift by -k (1..24; cap at 32)
         cmpa    #32
@@ -1727,7 +1733,52 @@ interCLK
         bne     interCLK0
         inc     CLK
 interCLK0
+        ldx     __clkPtr+2
+        beq     interCLK2
+
+        lda     #R0hi/256
+        tfr     a,dp
+
+        ldx     ARGEXP          ; saves ARG
+        ldy     FACEXP
+        ldu     ARGHO+1
+        ldd     FACHO+1
+        pshs    d,x,y,u
+
+        ldx     <R0hi
+        ldu     <R0lo
+        lda     ARGSGN
+        ldb     FACSGN
+        pshs    d,x,u
+
+        ldd     <R1             ; save R1 (UDIV/UMOD scratch)
+        ldx     <R1+2
+        pshs    d,x
+
+        ldx     #interCLK1-2
+        pshs    d,x
+        ldu     __clkPtr+2
+        pulu    pc
+        fdb     interCLK1
+interCLK1
+        puls    d,x
+        std     <R1
+        stx     <R1+2
+        puls    d,x,u
+        stb     FACSGN
+        sta     ARGSGN
+        stu     <R0lo
+        stx     <R0hi
+        puls    d,x,y,u
+        std     FACHO+1
+        stu     ARGHO+1
+        sty     FACEXP
+        stx     ARGEXP
+interCLK2
         jmp     KBIN
+
+__clkPtr
+        fdb     0,0
 
 opLDCLK pshs    cc
         orcc    #$50

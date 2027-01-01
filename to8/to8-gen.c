@@ -1,8 +1,41 @@
 /* TO8 backend for TCC - single-register pseudo-ASM generator.
  *
- * Version : 8.35.10 (VM float ops preserve ARG across EXTRA ROM calls)
+ * Version : 8.35.12 (to8-vm.asm opFTOI: fix 256x scale error in float->int)
  *
  * Changelog:
+ * - v8.35.12 CORRECTNESS FIX (to8-vm.asm opFTOI): the conversion
+ *   preloads R0 with the 24-bit FAC mantissa shifted left by 8
+ *   (bytes HO,MO,LO,00) but subtracted #152 from FACEXP - the
+ *   value-formula exponent - instead of #160, leaving the <<8 in
+ *   place: every runtime (int)float came out 256x too big
+ *   ((int)2.7f -> 691 = 0x2B3, (int)3.7f -> 947 = 0x3B3,
+ *   (long)(-2.5f*1e6f) -> 0xD9DA6000; reproduced on TOJE with
+ *   alignbug ftoint.c). Never seen before because no float->int
+ *   conversion had ever executed at runtime: the float Mandelbrot
+ *   compares via FCMP, counts iterations in ints, and every (int)
+ *   cast in the sources was constant-folded or contoured around.
+ *   The gen_cvt_ftoi fix (v8.35.11) made such casts executable and
+ *   exposed this immediately. Fix: suba #160, the exact mirror of
+ *   opITOF's subb #160; verified (int)2.7f -> 2, (int)1.0f -> 1,
+ *   (long)(-2.5f*1e6f) -> -2500000.
+ * - v8.35.11 CORRECTNESS FIX (gen_cvt_ftoi): OP_FTOI moves the value
+ *   F0 -> R0, but the SValue kept its old r=TREG_F0 while gen_cast()
+ *   (tccgen.c) retagged the type to int, so an argument spill
+ *   (save_reg_upstack -> store(TREG_F0, int-typed temp)) took the
+ *   float store path and picked OP_STF8 on an int slot - an operand
+ *   the STF8i macro does not take (c6809 "Expression Error" x6 on
+ *   to8-mand.c put_zoom/print_stats casts used directly as call
+ *   arguments, e.g. putu((unsigned)(zf + 0.5f))). Assignments
+ *   (zh = (int)(...)) only worked by accident: gv(RC_INT) ->
+ *   load(TREG_R0, F0-tagged sv) silently emits nothing and FTOI had
+ *   already left the value in R0. Worse, a float LVALUE cast
+ *   (g((int)v), v a param) never loaded F0 at all: FTOI read a
+ *   stale F0 and gfunc_call pushed the raw float bits as the int
+ *   (silent wrong code). Fix: gv(RC_FLOAT) first (loads the lvalue,
+ *   converts a parked lazy int via OP_ITOF), then e_op(OP_FTOI),
+ *   then retag vtop->r = TREG_R0, r2 = VT_CONST. Repro: alignbug
+ *   t4 (lvalue, silent garbage), t5 (binary op, STF8), t6
+ *   (assignment control, output unchanged).
  * - v8.35.10 CORRECTNESS FIX (to8-vm.asm FLTOP wrapper): the ROM
  *   binary float routines CLOBBER ARG. Empirically verified on the
  *   real machine (TOJE trace + patch tests): ADDGO overwrites ARG
@@ -1653,7 +1686,7 @@ ST_FUNC void gen_be32_impl(int v);
 /* v8.34.1: stamped by to8_print_banner into every generated listing -
  * KEEP IN SYNC with the "Version :" line at the top of this file (the
  * v8.32.0..v8.34.0 bumps forgot it; see header changelog). */
-#define TO8_GEN_VERSION "8.35.10"
+#define TO8_GEN_VERSION "8.35.12"
 
 /* must be defined before gfunc_prolog/epilog call them */
 ST_FUNC void gen_bounds_prolog(void) {}
@@ -3978,7 +4011,21 @@ void gen_cvt_itof(int t)
     if (vtop->r & VT_LVAL)
         gv(RC_INT);
 }
-void gen_cvt_ftoi(int t) { e_op(OP_FTOI); }
+void gen_cvt_ftoi(int t)
+{
+    /* Materialize the source into F0 first: a float LVALUE (param,
+     * local, global) is still unevaluated here, and a lazily-promoted
+     * int (r=TREG_R0 typed float) needs OP_ITOF - FTOI must not read
+     * a stale F0. Then FTOI moves the value F0 -> R0, so retag the
+     * register: the old TREG_F0 tag left the SValue claiming "in F0,
+     * typed int" and a spill (save_reg_upstack -> store(TREG_F0,
+     * int-typed temp)) took the float store path, emitting an
+     * OP_STF8 with a slot operand the STF8i macro does not take. */
+    gv(RC_FLOAT);
+    e_op(OP_FTOI);
+    vtop->r = TREG_R0;
+    vtop->r2 = VT_CONST;
+}
 void gen_cvt_ftof(int t) { /* precision change placeholder */ }
 
 /* ===================================================================
