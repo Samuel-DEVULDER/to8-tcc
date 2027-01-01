@@ -160,6 +160,9 @@ void put_time32(unsigned long t) {
 //     divide WIDTH) ---
 #define BLK_W 5
 
+// bump iterations threshold
+#define BUMP_ITER_THR 20
+
 #ifdef F8P24
 typedef int num;
 
@@ -359,6 +362,69 @@ typedef float num;
 #define fsqr(a)  ((a)*(a))
 #endif /* F8P24 */
 
+/* Decimal printer for num: sign slot + integer part padded to width
+ * (so decimal points align), then dec fractional digits by repeated
+ * frac *= 10. Width includes the sign slot ('-' or '+'). */
+static int num_digits(unsigned long v) { int d = 1; while(v >= 10) { v /= 10; d++; } return d; }
+#ifdef F8P24
+static void putf_w(num v, int dec, int width) {
+        int neg = 0, pad, i;
+        unsigned long ip, frac;
+        if(v < 0) { neg = 1; v = -v; }
+        ip = (unsigned long)(v >> 24);
+        pad = width - 1 - num_digits(ip);
+        while(pad-- > 0) PUTC(' ');
+        PUTC(neg ? '-' : '+');
+        putu((unsigned)ip);
+        if(dec > 0) {
+                frac = (unsigned long)v & 0xFFFFFFUL;
+                PUTC('.');
+                for(i = 0; i < dec; i++) {
+                        frac *= 10UL;
+                        PUTC('0' + (int)(frac >> 24));
+                        frac &= 0xFFFFFFUL;
+                }
+        }
+}
+static int num_pwidth(num v) {
+        unsigned long ip;
+        if(v < 0) v = -v;
+        ip = (unsigned long)(v >> 24);
+        return num_digits(ip) + 1;
+}
+#else /* float: scaled-integer printers (sv = value * 10^dec).
+ * NOTE: a float-parameter putf_w trips a backend bug ("LD on
+ * non-4-aligned slot") on v<0, so the float->micro conversion is
+ * done by the caller (struct-field loads are fine) and this printer
+ * is integer-only. num_pwidth_scaled() assumes dec = 6. */
+static void putf_scaled(long sv, int dec, int width) {
+        unsigned long uv, scale = 1, ip, frac;
+        int neg = 0, pad, i, d;
+        if(sv < 0) { neg = 1; uv = (unsigned long)(-sv); } else uv = (unsigned long)sv;
+        for(i = 0; i < dec; i++) scale *= 10UL;
+        ip = uv / scale; frac = uv % scale;
+        pad = width - 1 - num_digits(ip);
+        while(pad-- > 0) PUTC(' ');
+        PUTC(neg ? '-' : '+');
+        putu32(ip);
+        if(dec > 0) {
+                PUTC('.');
+                for(i = 0; i < dec; i++) {
+                        scale /= 10UL;
+                        d = (int)(frac / scale);
+                        PUTC('0' + d);
+                        frac -= (unsigned long)d * scale;
+                }
+        }
+}
+static int num_pwidth_scaled(long sv) {
+        unsigned long ip;
+        if(sv < 0) sv = -sv;
+        ip = (unsigned long)sv / 1000000UL;
+        return num_digits(ip) + 1;
+}
+#endif
+
 static void fast_plot(int x, int y, int col) {
 #ifdef  __TO8__ 
         native(
@@ -408,6 +474,13 @@ static void fast_plot(int x, int y, int col) {
 
 typedef unsigned short iter_t;
 
+/* col[] is indexed directly by the iteration count in plot_iter():
+ * the largest index read is conf.max_iter, so max_iter must stay
+ * <= COL_MAX-1. init_conf clamps at COL_MAX-2 on entry (its
+ * conf->max_iter = max_iter + 1 then yields COL_MAX-1), and
+ * auto_bump caps at COL_MAX-1. */
+#define COL_MAX 2048
+
 
 // Pixel color from the iteration count: SAME formula + dithering as the
 // to8-mandel.c reference (the (x^y)&1 checkerboard is part of the image).
@@ -420,14 +493,14 @@ typedef unsigned short iter_t;
 // no iterate() call and are not counted.
 enum run_mode { MODE_STRIPE = 0, MODE_SAMPLE = 1 };
 enum zoom_action { ZA_RESUME = 0, ZA_APPLY = 1, ZA_HOME = 2, ZA_QUIT = 3 };
-struct run_stats { unsigned long time_ms; unsigned long n_iter; unsigned long start_ms; unsigned char timing; };
+struct run_stats { unsigned long time_ms; unsigned long n_iter; unsigned long n_filled; unsigned long start_ms; unsigned char timing; };
 struct config {
         iter_t max_iter;
         num cr, ci, ch;
         num cr_min, ci_min;
         num cr_rng, ci_rng;
         num cr_dlt, ci_dlt;
-        unsigned char col[1024];
+        unsigned char col[COL_MAX];
         unsigned char last_key;
         int mode, auto_iter;
         unsigned near_count;
@@ -443,10 +516,13 @@ struct stripe_state {
 } ss;
 struct sample_state { int started, done; unsigned rng; } sm;
 static int g_tours;   /* iterate() tour accumulator */
+static unsigned long g_filled;  /* pixels filled by PH_FILL, no iterate() */
 static void drain_tours(void) {
         struct run_stats *st = &conf.stats[conf.mode];
         st->n_iter += g_tours;
         g_tours = 0;
+        st->n_filled += g_filled;
+        g_filled = 0;
 }
 
 #define INIT(max_iter, cr, ci, h) \
@@ -463,11 +539,13 @@ void init_conf(struct config *conf, iter_t max_iter,
         if(height > F2NUM(32)) height = F2NUM(32);
         const num width = fmul(height,F2NUM(1.6));
         
-        // iterate() returns up to max_iter: keep it <= 1023 so the col[]
-        // access in plot_iter stays in bounds (fixes the latent col[1024]
-        // overread of the full view - the pixels that escaped on the first
-        // check now fall on the outermost band instead of reading garbage).
-        if(max_iter >= 1023) max_iter = 1022;
+        // iterate() returns up to max_iter: keep it <= COL_MAX-1 so
+        // the col[] access in plot_iter stays in bounds (fixes the
+        // latent col[] overread of the full view - the pixels that
+        // escaped on the first check now fall on the outermost band
+        // instead of reading garbage). Bound derived from sizeof(col):
+        // conf->max_iter = max_iter + 1 must not exceed max-1.
+        if(max_iter > max - 2) max_iter = max - 2;
         
         conf->max_iter = max_iter + one;
         
@@ -544,12 +622,12 @@ int iterate(num cr, num ci) {
         iter -= one;
     } while (iter && m < NUM_ESC);
 
-    // near-boundary window: escaped within the last 10 iterations. The
-    // old razor `!(iter-one)` (exactly max_iter-1 passes) matched 0 pixels
-    // at the home view - auto_iter never fired.
-    if(conf.auto_iter && iter && iter<=10) {
+    // near-boundary window: escaped within the last 7 iterations
+    // (!(iter&~7) = iter 1..7). near-pix are counted even when
+    // auto-iter is off; only the trigger is gated.
+    if(iter && !(iter&~7)) {
         conf.near_count += one;
-        if(conf.near_count>20) conf.auto_trigger = 1;
+        if(conf.auto_iter && conf.near_count>BUMP_ITER_THR) conf.auto_trigger = 1;
     }
 
     g_tours += conf.max_iter - iter;
@@ -699,6 +777,8 @@ static int mandel_stripe(void) {
                         break;
                 case PH_FILL:
                         if(fill_y>=yu) { STRIPE_RESUME; break; }
+                        /* first fill row (fill_y==y) was computed by PH_CHECK */
+                        if(fill_y != y) g_filled += bw - one;
                         for(old=bw-one; old>=one; old -= one) plot_iter(bx+old, fill_y, col);
                         fill_y += one; if(fill_y>=yu) STRIPE_RESUME;
                         break;
@@ -722,17 +802,30 @@ static int mandel_stripe(void) {
 static void reset_renderers(void) {
         reset_stripe(); reset_sample();
         conf.near_count = 0; conf.auto_trigger = 0;
+        /* per-view spared/calc counters: n_filled must stay within one
+           screen (WIDTH*HEIGHT) for the spared percentage in
+           print_stats; g_tours/g_filled are drained at every
+           mandel_* exit, so they are normally 0 here. */
+        conf.stats[MODE_STRIPE].n_filled = 0;
+        conf.stats[MODE_SAMPLE].n_filled = 0;
+        g_filled = 0;
 }
 static void auto_bump(void) {
         iter_t nm;
+        int inc;
         conf.auto_trigger = 0; conf.near_count = 0;
-        if(conf.max_iter>=1023) return;
+        if(conf.max_iter >= COL_MAX - 1) return;
         pause_timing(); BEEP();
-        nm = conf.max_iter + conf.max_iter/10;
-        if(nm<=conf.max_iter) nm = conf.max_iter + 1;
-        if(nm>1023) nm = 1023;
+        /* generous floor of 32: at small max_iter a proportional
+           bump (+10%) was only ~+9, so auto-iter fired again almost
+           immediately after each restart. Above 512, +ITER>>4. */
+        inc = conf.max_iter >> 4;
+        if(inc < 32) inc = 32;
+        nm = conf.max_iter + inc;
+        if(nm > COL_MAX - 1) nm = COL_MAX - 1;
+        if(nm <= conf.max_iter) nm = COL_MAX - 1;
         conf.max_iter = nm;
-        reset_renderers(); CLS(); start_timing();
+        reset_renderers(); start_timing();   /* no CLS: full repaint */
 }
 
 
@@ -940,51 +1033,130 @@ void init_gfx(void) {
 
 static int handle_zoom(int act) {
         if(act==ZA_QUIT) return 0;
-        if(act==ZA_HOME) { home(); reset_renderers(); CLS(); }
-        else if(act==ZA_APPLY) { reset_renderers(); CLS(); }
+        if(act==ZA_HOME) { home(); reset_renderers(); }   /* no CLS: full repaint */
+        else if(act==ZA_APPLY) { reset_renderers(); }
         else if(conf.mode==MODE_STRIPE ? ss.done : sm.done) return 0;
         start_timing();
         return 1;
 }
+/* zoom = 2.2 / conf.ch (1.00x at the home view, ch = 2.20): two
+ * decimals below 100, integer below 1e6, scientific (3 sig. digits)
+ * above. Computed outside num (f8.24 saturates at +-128). */
+static void put_zoom_sci(unsigned long z) {
+        int e = 0, d;
+        unsigned long div = 1, m, t = z;
+        while(t >= 10) { t /= 10; e++; div *= 10; }
+        div /= 100;
+        m = (z + div/2) / div;
+        if(m >= 1000) { m /= 10; e++; }
+        putu((unsigned)(m/100));
+        PUTC('.'); d = (int)(m % 100); PUTC('0' + d/10); PUTC('0' + d%10);
+        PUTC('e'); putu((unsigned)e); PUTC('x');
+}
+static void put_zoom(void) {
+#ifdef F8P24
+        unsigned long h = (unsigned long)conf.ch, z, zh;
+        int d;
+        if(!h) { puts("inf x"); return; }
+        z = (36909875UL + h/2) / h;   /* 2.2 << 24, rounded */
+        if(z < 100) {
+                zh = (3690987500UL + h/2) / h;
+                if(zh >= 10000) { puts("100x"); return; }
+                putu((unsigned)(zh/100));
+                PUTC('.'); d = (int)(zh % 100); PUTC('0' + d/10); PUTC('0' + d%10);
+                PUTC('x');
+        } else if(z < 1000000UL) { putu32(z); PUTC('x'); }
+        else put_zoom_sci(z);
+#else
+        float zf = 2.2f / conf.ch;
+        int zh, d, e, m;
+        if(!(zf > 0.0f)) { puts("inf x"); return; }
+        if(zf < 100.0f) {
+                zh = (int)(zf * 100.0f + 0.5f);
+                if(zh >= 10000) { puts("100x"); return; }
+                putu((unsigned)(zh/100));
+                PUTC('.'); d = zh % 100; PUTC('0' + d/10); PUTC('0' + d%10);
+                PUTC('x');
+        } else if(zf < 1000000.0f) { putu((unsigned)(zf + 0.5f)); PUTC('x'); }
+        else {
+                e = 0;
+                while(zf >= 10.0f) { zf /= 10.0f; e++; }
+                m = (int)(zf * 100.0f + 0.5f);
+                if(m >= 1000) { m /= 10; e++; }
+                putu((unsigned)(m/100));
+                PUTC('.'); d = m % 100; PUTC('0' + d/10); PUTC('0' + d%10);
+                PUTC('e'); putu((unsigned)e); PUTC('x');
+        }
+#endif
+}
 static void print_stats(void) {
+        unsigned long filled, pct10;
         GFX(GFX_MODE_40); PAPER(0); INK(8); CLS();
-        puts("STRIPE "); put_time32(conf.stats[MODE_STRIPE].time_ms);
-        puts(" calc: "); putu32(conf.stats[MODE_STRIPE].n_iter); puts("\r\n");
-        puts("SAMPLE "); put_time32(conf.stats[MODE_SAMPLE].time_ms);
-        puts(" calc: "); putu32(conf.stats[MODE_SAMPLE].n_iter); puts("\r\n");
-        puts("iter: "); putu32(conf.max_iter); puts("\r\n");
+        /* center, each number at its own width (no shared-width pad:
+           that left a hole before ci), one space between them */
+        puts("center.....: ");
+#ifdef F8P24
+        putf_w(conf.cr, 6, num_pwidth(conf.cr)); PUTC(' ');
+        putf_w(conf.ci, 6, num_pwidth(conf.ci));
+#else
+        { long scr = (long)(conf.cr * 1000000.0f);
+          long sci = (long)(conf.ci * 1000000.0f);
+          putf_scaled(scr, 6, num_pwidth_scaled(scr)); PUTC(' ');
+          putf_scaled(sci, 6, num_pwidth_scaled(sci)); }
+#endif
+        puts(" i\r\n");
+        puts("zoom.......: "); put_zoom(); puts("\r\n");
+        puts("STRIPE.....: "); put_time32(conf.stats[MODE_STRIPE].time_ms); puts("\r\n");
+        puts("  iter.....: "); putu32(conf.stats[MODE_STRIPE].n_iter); puts("\r\n");
+        /* spared pixels as a percentage of the screen (n_filled is
+           reset per view in reset_renderers(), so <= WIDTH*HEIGHT) */
+        filled = conf.stats[MODE_STRIPE].n_filled;
+        pct10 = filled * 1000UL / (unsigned long)(WIDTH * HEIGHT);
+        if(pct10 > 1000UL) pct10 = 1000UL;
+        puts("  spared...: "); putu32(pct10 / 10UL); PUTC('.');
+        PUTC('0' + (int)(pct10 % 10UL)); PUTC('%'); puts("\r\n");
+        puts("SAMPLE.....: "); put_time32(conf.stats[MODE_SAMPLE].time_ms); puts("\r\n");
+        puts("  iter.....: "); putu32(conf.stats[MODE_SAMPLE].n_iter); puts("\r\n");
+        puts("max-iter...: "); putu32(conf.max_iter); puts("\r\n");
+        puts("auto-iter..: "); puts(conf.auto_iter ? "on" : "off"); puts("\r\n");
+        /* current near_count over its trigger threshold (BUMP_ITER_THR) */
+        puts("near-pix...: "); putu32(conf.near_count); PUTC('/');
+        putu32(BUMP_ITER_THR); puts("\r\n");
 }
 /* Raccourcis clavier, puis ENTER pour lancer le dessin. Les autres
  * touches sont avalees (la touche de boot reste dans le tampon) :
  * le ENTER consomme ici ne basculera pas le mode stripe/sample. */
 static void help_screen(void) {
-        puts("MANDELBROT - raccourcis clavier\r\n");
-        puts("\r\nPendant le rendu:\r\n");
-        puts("ENTER   stripe/sample\r\n");
-        puts("STOP    ouvrir le zoom\r\n");
-        puts("A       auto-iteration on/off\r\n");
-        puts("HOME,RAZ vue initiale\r\n");
-        puts("\r\nDans le zoom:\r\n");
-        puts("FLECHES deplacer le centre\r\n");
-        puts("+ / -   taille du cadre\r\n");
-        puts("ENTER   valider le zoom\r\n");
-        puts("ESC/STOP abandonner (reprend)\r\n");
-        puts("CTRL-C  quitter\r\n");
-        puts("\r\nENTER pour lancer le dessin...\r\n");
+        puts("MANDELBROT - raccourcis\r\n"
+             "\r\n"
+             "Rendu:\r\n"
+             "ENTER    stripe/sample\r\n"
+             "STOP     zoom\r\n"
+             "A        auto-iter on/off\r\n"
+             "HOME,RAZ vue initiale\r\n"
+             "\r\n"
+             "Zoom:\r\n"
+             "FLECHES  deplacer centre\r\n"
+             "+/-      taille cadre\r\n"
+             "ENTER    valider\r\n"
+             "ESC/STOP reprendre\r\n"
+             "CTRL-C   quitter\r\n"
+             "\r\n"
+             "ENTER lance le dessin...\r\n");
         { int c; for(;;) { while(!(c = GETC())); if(c==13) return; } }
 }
 void main(int ac,  char **av) {
         int k;
         /* force le texte 40 colonnes: le mode laisse par le boot n'est
          * pas garanti (l'aide doit etre lisible, pas rendue en bitmap) */
-        GFX(GFX_MODE_40); PAPER(0); INK(8); CLS();
+        GFX(GFX_MODE_40); PAPER(0); INK(7); BORDER(0); CLS();
         help_screen();
         init_gfx();
-        conf.mode = MODE_STRIPE; conf.auto_iter = 0;
+        conf.mode = MODE_STRIPE; conf.auto_iter = 1;   /* on by default (key A toggles) */
         conf.near_count = 0; conf.auto_trigger = 0; conf.last_key = 0;
-        conf.stats[0].time_ms = 0; conf.stats[0].n_iter = 0;
+        conf.stats[0].time_ms = 0; conf.stats[0].n_iter = 0; conf.stats[0].n_filled = 0;
         conf.stats[0].start_ms = 0; conf.stats[0].timing = 0;
-        conf.stats[1].time_ms = 0; conf.stats[1].n_iter = 0;
+        conf.stats[1].time_ms = 0; conf.stats[1].n_iter = 0; conf.stats[1].n_filled = 0;
         conf.stats[1].start_ms = 0; conf.stats[1].timing = 0;
         home(); CLS(); reset_renderers(); start_timing();
         for(;;) {
@@ -1009,7 +1181,7 @@ void main(int ac,  char **av) {
                         int act; pause_timing();
                         act = zoom(); if(!handle_zoom(act)) break;
                 } else if(k==30 || k==12) {
-                        pause_timing(); home(); reset_renderers(); CLS(); start_timing();
+                        pause_timing(); home(); reset_renderers(); start_timing(); /* no CLS: full repaint */
                 } else if(k==65 || k==97) {
                         conf.auto_iter = !conf.auto_iter; conf.near_count = 0;
                         BEEP();

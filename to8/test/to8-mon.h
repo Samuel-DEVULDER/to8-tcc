@@ -37,6 +37,18 @@ void PLOT(int x, int y, int col) {
 	       "jsr	$E80f");
 }
 
+int POINT(int x, int y) {
+	int r=0;
+	native("ldx	8+2,s\n\t"
+	       "ldy	12+2,s\n\t"
+	       "jsr	$E821\n\t"
+		   "sex\n\t"
+           "std 2,s\n\t"
+           "tfr a,b\n\t"
+           "std ,s");
+	return r;
+}
+
 int SETP(int a, int x, int y) {
 #ifdef  __TO8__
         int r = 0;
@@ -64,5 +76,8 @@ enum GFX_MODE {
 #define INK(col)    GFX(col + (col>=8 ? 0x68 : 0x40))
 #define PAPER(col)  GFX(col + (col>=8 ? 0x70 : 0x50))
 #define BORDER(col) GFX(col + (col>=8 ? 0x78 : 0x60))
+
+/* if not NULL, will be called 10 times a second */
+extern void (*_clkPtr)(void);
 
 #endif
