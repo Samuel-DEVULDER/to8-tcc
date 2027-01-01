@@ -798,6 +798,13 @@ static int mandel_stripe(void) {
 #undef STRIPE_RESUME
 #undef STRIPE_NEXT
 
+
+static void flash(void) {
+	BORDER(7);
+	BEEP();
+	BORDER(0);
+}
+
 static void reset_renderers(void) {
         reset_stripe(); reset_sample();
         conf.near_count = 0; conf.auto_trigger = 0;
@@ -814,7 +821,7 @@ static void auto_bump(void) {
         int inc;
         conf.auto_trigger = 0; conf.near_count = 0;
         if(conf.max_iter >= COL_MAX - 1) return;
-        pause_timing(); BEEP();
+        pause_timing(); flash();
         /* generous floor of 32: at small max_iter a proportional
            bump (+10%) was only ~+9, so auto-iter fired again almost
            immediately after each restart. Above 512, +ITER>>4. */
@@ -951,7 +958,7 @@ int zoom(void) {
                         /* plain h/100 in float arithmetic */
                         num nh = fmul(conf.ch, h/100.0f);
 #endif
-                        if(nh > F2NUM(32)) { nh = F2NUM(32); BEEP(); }
+                        if(nh > F2NUM(32)) { nh = F2NUM(32); flash(); }
                         init_conf(&conf,conf.max_iter-1,xr,xi,nh);
                         return ZA_APPLY;
                 }
@@ -961,13 +968,13 @@ int zoom(void) {
                 case 27: // ESC
                         return ZA_RESUME;
                 case '+': case 29: // DEL (zoom out, x1.05/press, cap 400)
-                        if(h >= 400) { BEEP(); break; }
+                        if(h >= 400) { flash(); break; }
                         h = 1+((h*68813)>>16);
                         if(h > 400) h = 400;
                         break;
                 case '-': case 28: // INS (zoom in, x0.952/press)
                         if(h > 4) h = (h*62415)>>16;
-                        else BEEP();
+                        else flash();
                         break;
                 case 8: //  left
                         x -= one; xr -= dr;
@@ -1164,7 +1171,7 @@ void main(int ac,  char **av) {
                 if(conf.mode==MODE_STRIPE) k = mandel_stripe();
                 else k = mandel_sample();
                 if(k==0) {
-                        int act; pause_timing(); BEEP();
+                        int act; pause_timing(); flash();
                         act = zoom(); if(!handle_zoom(act)) break; continue;
                 }
                 if(k<0) { auto_bump(); continue; }
@@ -1184,7 +1191,7 @@ void main(int ac,  char **av) {
                         pause_timing(); home(); reset_renderers(); start_timing(); /* no CLS: full repaint */
                 } else if(k==65 || k==97) {
                         conf.auto_iter = !conf.auto_iter; conf.near_count = 0;
-                        BEEP();
+                        flash();
                 }
         }
         print_stats();
