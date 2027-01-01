@@ -619,8 +619,7 @@ int iterate(num cr, num ci) {
 #endif
         zr = cr + (zr2 - zi2);
 
-        iter -= one;
-    } while (iter && m < NUM_ESC);
+        iter -= one;    } while (iter && m < NUM_ESC);
 
     // near-boundary window: escaped within the last 7 iterations
     // (!(iter&~7) = iter 1..7). near-pix are counted even when
@@ -1127,29 +1126,30 @@ static void print_stats(void) {
  * touches sont avalees (la touche de boot reste dans le tampon) :
  * le ENTER consomme ici ne basculera pas le mode stripe/sample. */
 static void help_screen(void) {
+        GFX(GFX_MODE_40); PAPER(0); INK(7); CURSOR(0); BORDER(0); CLS();
         puts("MANDELBROT - raccourcis\r\n"
              "\r\n"
              "Rendu:\r\n"
-             "ENTER    stripe/sample\r\n"
-             "STOP     zoom\r\n"
-             "A        auto-iter on/off\r\n"
-             "HOME,RAZ vue initiale\r\n"
+             "  ENTER    stripe/sample\r\n"
+             "  STOP     zoom\r\n"
+             "  A        auto-iter on/off\r\n"
+             "  HOME,RAZ vue initiale\r\n"
              "\r\n"
              "Zoom:\r\n"
-             "FLECHES  deplacer centre\r\n"
-             "+/-      taille cadre\r\n"
-             "ENTER    valider\r\n"
-             "ESC/STOP reprendre\r\n"
-             "CTRL-C   quitter\r\n"
+             "  FLECHES  deplacer centre\r\n"
+             "  INS/DEL  taille cadre\r\n"
+             "  ENTER    valider\r\n"
+             "  STOP     reprendre\r\n"
+             "  CTRL-C   quitter\r\n"
              "\r\n"
-             "ENTER lance le dessin...\r\n");
-        { int c; for(;;) { while(!(c = GETC())); if(c==13) return; } }
+             "ENTER lance le dessin...");
+        while(!(GETC()==13));
+	GFX(GFX_MODE_BM16);
 }
 void main(int ac,  char **av) {
         int k;
         /* force le texte 40 colonnes: le mode laisse par le boot n'est
          * pas garanti (l'aide doit etre lisible, pas rendue en bitmap) */
-        GFX(GFX_MODE_40); PAPER(0); INK(7); BORDER(0); CLS();
         help_screen();
         init_gfx();
         conf.mode = MODE_STRIPE; conf.auto_iter = 1;   /* on by default (key A toggles) */
