@@ -163,6 +163,11 @@ void put_time32(unsigned long t) {
 // bump iterations threshold
 #define BUMP_ITER_THR 20
 
+// p/P palette rotation state: P_flag in {-1,0,+1}; p (key 112) -> tmp=-1,
+// P (key 80) -> tmp=+1; P_flag = (P_flag==tmp) ? 0 : tmp.
+static int P_flag;
+static unsigned short rlap[16];   /* working copy of pal, rotated by rot_palette */
+
 #ifdef F8P24
 typedef int num;
 
@@ -805,6 +810,44 @@ static void flash(void) {
 	BORDER(0);
 }
 
+/* p/P key code -> tmp: 112 ('p') -> -1, 80 ('P') -> +1, else 0 */
+static int set_rot(int c) {
+	if(c==112) return -1;
+	if(c==80) return 1;
+	return 0;
+}
+
+/* Rotate the palette tranches 1..15 (tranche 0 black, fixed): save one
+ * end, shift the loop, copy the saved value to the other end; then
+ * apply via SETP(0xFF,(int)rlap,0). Direction follows P_flag:
+ * P_flag<0 -> indices decrease (new[i]=old[i+1], new[15]=old[1]);
+ * P_flag>0 -> indices increase (new[i]=old[i-1], new[1]=old[15]). */
+static void rot_palette(void) {
+	unsigned short sv;
+	if(P_flag < 0) {
+		sv = rlap[1];
+		for(int i = 1; i < 15; i++) rlap[i] = rlap[i+1];
+		rlap[15] = sv;
+	} else {
+		sv = rlap[15];
+		for(int i = 15; i > 1; i--) rlap[i] = rlap[i-1];
+		rlap[1] = sv;
+	}
+	SETP(0xFF, (int)rlap, 0);
+}
+
+/* p/P key handler: critical section (IRQ idiom).
+ * int old=IRQ(0); P_flag=(P_flag==tmp)?0:tmp;
+ * _clkPtr=P_flag?rot_palette:0; IRQ(old); flash(); */
+static void rot_key(int k) {
+	int tmp = set_rot(k);
+	if(!tmp) return;
+	int old = IRQ(0);
+	P_flag = (P_flag==tmp) ? 0 : tmp;
+	_clkPtr = P_flag ? rot_palette : 0;
+	IRQ(old);
+	flash();
+}
 static void reset_renderers(void) {
         reset_stripe(); reset_sample();
         conf.near_count = 0; conf.auto_trigger = 0;
@@ -988,6 +1031,9 @@ int zoom(void) {
                 case 11: // up
                         y -= one+one; xi += di;
                         break;
+                case 112: case 80: // p/P: rotate palette direction
+                        rot_key(c);
+                        break;
                 }
                 zoom_box(x,y,h);
         }
@@ -1035,6 +1081,7 @@ void init_gfx(void) {
 	BORDER(0);
 	GFX(GFX_MODE_BM16);
         SETP(0xFF, (int)pal, 0);
+	for(int i = 0; i < 16; i++) rlap[i] = pal[i];
 }
 
 static int handle_zoom(int act) {
@@ -1141,6 +1188,7 @@ static void help_screen(void) {
              "  STOP     zoom\r\n"
              "  A        auto-iter on/off\r\n"
              "  HOME,RAZ vue initiale\r\n"
+             "  P/p     sens / autre sens (double = stop)\r\n"
              "\r\n"
              "Zoom:\r\n"
              "  FLECHES  deplacer centre\r\n"
@@ -1192,7 +1240,7 @@ void main(int ac,  char **av) {
                 } else if(k==65 || k==97) {
                         conf.auto_iter = !conf.auto_iter; conf.near_count = 0;
                         flash();
-                }
+                } else if(set_rot(k)) rot_key(k);
         }
         print_stats();
 }

@@ -80,4 +80,34 @@ enum GFX_MODE {
 /* if not NULL, will be called 10 times a second */
 extern void (*_clkPtr)(void);
 
+/* sets  and returns the previous status of irq */
+int IRQ(int on) {
+	int r = 0;
+	/* r = previous IRQ state (bit 4 of slot 3,s, the CC mirror):
+	   read it via lda 3,s, expose it via slot 2,s, then set/clear
+	   bit 4 in the slot via lda 3,s / ora #$10 or and #$EF,
+	   tfr a,cc, stb 3,s. */
+	native("lda     3,s\n\t"
+		   "tfr     a,b\n\t"
+		   "andb #$10\n\t"
+		   "lsrb\n\t"
+		   "lsrb\n\t"
+		   "lsrb\n\t"
+		   "lsrb\n\t"
+		   "stb 2,s");
+	if(on) {
+		native("lda     3,s\n\t"
+		   "ora     #$10\n\t"
+		   "tfr     a,cc\n\t"
+		   "tfr     a,b\n\t"
+		   "stb     3,s");
+	} else {
+		native("lda     3,s\n\t"
+		   "anda    #$EF\n\t"
+		   "tfr     a,cc\n\t"
+		   "tfr     a,b\n\t"
+		   "stb     3,s");
+	}
+	return r;
+}
 #endif
